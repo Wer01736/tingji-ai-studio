@@ -1,0 +1,1596 @@
+import { useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  History,
+  Settings2,
+  ChevronRight,
+  ChevronLeft,
+  FolderOpen,
+  Lock,
+  AudioLines,
+  Play,
+  CircleHelp,
+  KeyRound,
+  LoaderCircle,
+} from 'lucide-react'
+import { art } from './art'
+import { list, readAudio, save, remove } from './db'
+import {
+  consolidate,
+  maybeAutoSummarize,
+  poll,
+  retryFailed,
+  sliceSummary,
+  submit,
+  transcriptText,
+} from './gemini'
+import * as vault from './vault'
+import Editor, { Modal, useURL } from './Editor'
+import {
+  COOLDOWN_SECONDS,
+  MODE_OPTIONS,
+  estimateQuota,
+  newMemo,
+  parseOutput,
+  sampleText,
+  stamp,
+  type Memo,
+  type ModelMode,
+} from './model'
+import { formatResetTime, isQuotaMessage } from './quota'
+import {
+  driveConfigured,
+  clearGoogleToken,
+  initGoogleAuth,
+  signInGoogle,
+  signOutGoogle,
+} from './googleAuth'
+import {
+  DRIVE_FOLDER_NAME,
+  DRIVE_GLOSSARY_FILENAME,
+  DriveAuthError,
+  clearDriveFolderCache,
+  deleteDriveFile,
+  downloadDriveFile,
+  ensureDriveFolders,
+  listDriveSyncedMemos,
+  readDriveGlossaryFile,
+  syncMemoToDrive,
+  uploadFileToDriveFolder,
+  type DriveFolders,
+} from './drive'
+import {
+  DEFAULT_ENGINEERING_TERMS,
+  DEFAULT_USER_PROMPT,
+  MAX_CUSTOM_PROMPT_LENGTH,
+  MAX_TERMS_LENGTH,
+  getCustomPrompt,
+  getTerms,
+  mergeTerms,
+  saveCustomPrompt,
+  saveTerms,
+} from './prompts'
+import { DrivePickerModal, GoogleSignInButton } from './DriveUI'
+import type { User } from 'firebase/auth'
+import './style.css'
+
+const banner = { __html: art() }
+const modeKey = 'tingji.mode.v1'
+let volatileMode: ModelMode | undefined
+const isMode = (v: unknown): v is ModelMode =>
+  MODE_OPTIONS.some((o) => o.id === v)
+function getMode(): ModelMode {
+  if (volatileMode) return volatileMode
+  try {
+    const saved = localStorage.getItem(modeKey)
+    if (isMode(saved)) return saved
+  } catch {}
+  return 'transcribe'
+}
+function saveMode(value: ModelMode) {
+  try {
+    localStorage.setItem(modeKey, value)
+    volatileMode = undefined
+  } catch {
+    volatileMode = value
+  }
+}
+function message(e: unknown) {
+  return e instanceof Error ? e.message : '未完成，請稍後再試。'
+}
+async function sample() {
+  const r = await fetch('/sample.m4a')
+  if (!r.ok) throw Error('無法載入範例音檔。')
+  return new File([await r.blob()], '聽記測試.m4a', { type: 'audio/mp4' })
+}
+function Settings({
+  active,
+  mode,
+  setMode,
+  focusPrompt,
+  change,
+  close,
+}: {
+  active: boolean
+  mode: ModelMode
+  setMode: (m: ModelMode) => void
+  focusPrompt?: boolean
+  change: (k: string) => void
+  close: () => void
+}) {
+  const [has, hasKey] = useState(vault.remembered),
+    [replace, replacing] = useState(false)
+  const [key, setKey] = useState(''),
+    [pass, setPass] = useState(''),
+    [remember, keep] = useState(false)
+  const [terms, edit] = useState(getTerms()),
+    [customPrompt, editPrompt] = useState(getCustomPrompt()),
+    [importInfo, setImportInfo] = useState(''),
+    [warn, say] = useState(''),
+    [busy, setBusy] = useState(false),
+    [confirmRemove, setConfirmRemove] = useState(false)
+  const glossaryPicker = useRef<HTMLInputElement>(null)
+  const promptSectionRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (focusPrompt) {
+      promptSectionRef.current?.scrollIntoView({ block: 'start' })
+    }
+  }, [focusPrompt])
+  const unlock = has && !active && !replace,
+    entering = replace || (!has && !active)
+  async function importGlossaryFile(f?: File) {
+    if (!f) return
+    try {
+      const text = (await f.text()).replace(/^\uFEFF/, '').trim()
+      if (!text) {
+        setImportInfo('選取的文字檔為空，未變更詞庫。')
+        return
+      }
+      const next = mergeTerms(terms, text)
+      edit(next)
+      setImportInfo(`已自「${f.name}」匯入並合併詞庫（共 ${next.split(/\n/).filter(Boolean).length} 條）`)
+    } catch {
+      setImportInfo('無法讀取此文字檔，請確認為 UTF-8 編碼的 .txt 檔。')
+    }
+  }
+  async function accept() {
+    setBusy(true)
+    try {
+      if (entering) {
+        const k = key.trim()
+        if (!/^[!-~]{16,500}$/.test(k))
+          throw Error('請貼上完整的 API 金鑰。')
+        if (remember && pass.length < 10)
+          throw Error('密碼需至少 10 個字元。')
+        if (remember) await vault.lock(k, pass)
+        else vault.forget()
+        change(k)
+      } else if (unlock) {
+        try {
+          change(await vault.unlock(pass))
+        } catch {
+          throw Error('密碼不正確。')
+        }
+      }
+      saveTerms(terms)
+      saveCustomPrompt(customPrompt)
+      close()
+    } catch (e) {
+      say(message(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Modal close={close} title="設定">
+      <p className="muted">
+        使用自己的 Gemini API 金鑰。
+        <a
+          href="https://aistudio.google.com/api-keys"
+          target="_blank"
+          rel="noreferrer"
+        >
+          取得金鑰
+        </a>
+      </p>
+      <div className="privacy">
+        請確認專案額度與隱私設定；免費層級請勿上傳機密資料。
+      </div>
+      {entering && (
+        <>
+          <label>
+            API 金鑰
+            <input
+              type="password"
+              aria-label="Gemini API Key"
+              autoComplete="off"
+              placeholder="貼上金鑰"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          </label>
+          <label className="accept">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => keep(e.target.checked)}
+            />
+            記住金鑰（加密，密碼至少 10 字元）
+          </label>
+          {!remember && (
+            <div className="hint">
+              重新整理後需重新輸入{has ? '，並移除已存金鑰' : ''}
+            </div>
+          )}
+        </>
+      )}
+      {(unlock || remember) && (
+        <label>
+          {unlock ? '解鎖密碼' : '設定解鎖密碼'}
+          <input
+            aria-label="解鎖密碼"
+            type="password"
+            autoComplete="off"
+            value={pass}
+            onChange={(e) => setPass(e.target.value)}
+            placeholder={unlock ? '輸入密碼' : '至少 10 個字元'}
+          />
+        </label>
+      )}
+      {!entering && (
+        <div className="row">
+          {active && <span className="tag">已載入金鑰</span>}
+          <button
+            className="link"
+            onClick={() => {
+              setConfirmRemove(false)
+              replacing(true)
+              setPass('')
+            }}
+          >
+            更換
+          </button>
+          {confirmRemove ? (
+            <>
+              <button
+                className="link danger"
+                onClick={() => {
+                  vault.forget()
+                  change('')
+                  hasKey(false)
+                  setKey('')
+                  setPass('')
+                  setConfirmRemove(false)
+                }}
+              >
+                確認移除
+              </button>
+              <button
+                className="link"
+                onClick={() => setConfirmRemove(false)}
+              >
+                取消
+              </button>
+            </>
+          ) : (
+            <button
+              className="link danger"
+              onClick={() => setConfirmRemove(true)}
+            >
+              移除
+            </button>
+          )}
+        </div>
+      )}
+      <label className="dict">
+        轉寫模式
+        <select
+          className="modeSelect"
+          aria-label="轉寫模式"
+          value={mode}
+          onChange={(e) => {
+            const next = e.target.value as ModelMode
+            setMode(next)
+            saveMode(next)
+          }}
+        >
+          {MODE_OPTIONS.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+        <div className="hint">
+          {MODE_OPTIONS.find((o) => o.id === mode)?.detail}
+        </div>
+      </label>
+      <div className="dict">
+        <div className="fieldHead">
+          <label htmlFor="termsInput">工程常用詞庫</label>
+          <div className="fieldActions">
+            <button
+              type="button"
+              className="link"
+              onClick={() => glossaryPicker.current?.click()}
+            >
+              匯入 .txt
+            </button>
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                edit(DEFAULT_ENGINEERING_TERMS)
+                setImportInfo('已恢復系統預設工程詞庫')
+              }}
+            >
+              恢復預設
+            </button>
+          </div>
+        </div>
+        <input
+          ref={glossaryPicker}
+          hidden
+          type="file"
+          aria-label="匯入詞庫文字檔"
+          accept=".txt,text/plain"
+          onChange={(e) => {
+            void importGlossaryFile(e.target.files?.[0])
+            e.target.value = ''
+          }}
+        />
+        <textarea
+          id="termsInput"
+          placeholder="每行一個詞，例如：10 噸、PSI、有粗有細、施工圖"
+          rows={4}
+          maxLength={MAX_TERMS_LENGTH}
+          value={terms}
+          onChange={(e) => edit(e.target.value)}
+        />
+        <div className="hint">
+          {importInfo ||
+            `已預設工程常用單位與詞彙，可自由增刪或匯入 .txt；若在 Google 雲端硬碟「${DRIVE_FOLDER_NAME}」放入「${DRIVE_GLOSSARY_FILENAME}」，轉寫時會自動合併讀取。`}
+        </div>
+      </div>
+      <div className="dict" ref={promptSectionRef}>
+        <div className="fieldHead">
+          <label htmlFor="customPromptInput">統整與呈現要求（Prompt）</label>
+          <button
+            type="button"
+            className="link"
+            onClick={() => editPrompt(DEFAULT_USER_PROMPT)}
+          >
+            恢復預設
+          </button>
+        </div>
+        <textarea
+          id="customPromptInput"
+          placeholder="描述你希望的重點順序、工程關注項目或呈現方式"
+          rows={6}
+          maxLength={MAX_CUSTOM_PROMPT_LENGTH}
+          value={customPrompt}
+          onChange={(e) => editPrompt(e.target.value)}
+        />
+        <div className="hint">
+          可依個人或團隊習慣調整整理方式（例如強調的規格項目或排版順序）；繁體字、防腦補、否定詞與異常數字／疑義檢查會由系統底層自動保護。
+        </div>
+      </div>
+      {warn && (
+        <p className="warn" role="alert">
+          {warn}
+        </p>
+      )}
+      <div className="row exportButtons">
+        {!active && (
+          <button
+            className="alt"
+            onClick={() => {
+              saveTerms(terms)
+              saveCustomPrompt(customPrompt)
+              close()
+            }}
+          >
+            儲存詞庫與設定
+          </button>
+        )}
+        <button className="primary" disabled={busy} onClick={accept}>
+          {unlock ? '解鎖並儲存' : '儲存'}
+        </button>
+      </div>
+    </Modal>
+  )
+}
+function Preview({
+  file,
+  active,
+  mode,
+  setMode,
+  start,
+  settings,
+  reselect,
+  close,
+}: {
+  file: File
+  active: boolean
+  mode: ModelMode
+  setMode: (m: ModelMode) => void
+  start: (seconds: number, paced: boolean, selectedMode: ModelMode) => void
+  settings: () => void
+  reselect: () => void
+  close: () => void
+}) {
+  const url = useURL(file),
+    [seconds, set] = useState(0),
+    [err, say] = useState(''),
+    [invalid, setInvalid] = useState<'' | 'unreadable'>(''),
+    [paced, setPaced] = useState(true)
+  const est = seconds && !err ? estimateQuota(seconds, file.size, paced) : null
+  const tokenLabel = est
+    ? est.audioTokens >= 10000
+      ? '約 ' + (est.audioTokens / 10000).toFixed(1) + ' 萬 tokens'
+      : '約 ' + est.audioTokens.toLocaleString('zh-TW') + ' tokens'
+    : ''
+  return (
+    <Modal title="確認錄音" close={close}>
+      <div className="clipTitle">
+        <AudioLines />
+        {file.name}
+      </div>
+      <div id="clipMeta" className="muted">
+        {(file.size / 1e6).toFixed(2)} MB　·　
+        {invalid === 'unreadable'
+          ? '無法讀取'
+          : seconds
+            ? stamp(seconds)
+            : '讀取中…'}
+      </div>
+      <audio
+        id="preview"
+        src={url || undefined}
+        controls
+        playsInline
+        preload="metadata"
+        onError={() => {
+          set(0)
+          setInvalid('unreadable')
+          say('無法讀取此音檔，請改用可播放的 M4A、MP3 或 WAV。')
+        }}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration
+          try {
+            newMemo(file, d)
+            set(d)
+            setInvalid('')
+            say('')
+          } catch (e) {
+            set(0)
+            setInvalid('unreadable')
+            say(message(e))
+          }
+        }}
+      />
+      {err && <p className="warn">{err}</p>}
+      {est && (
+        <div className="estimateBox">
+          <div>
+            <span>音訊量</span>
+            <strong>{tokenLabel}（32／秒）</strong>
+          </div>
+          <div>
+            <span>分段規劃</span>
+            <strong>
+              {est.segments} 段
+              {est.segments > 1
+                ? '（每段約 ' +
+                  est.minutesPerSegment +
+                  ' 分鐘 · ' +
+                  Math.round(est.tokensPerSegment / 1000) +
+                  'k tokens）'
+                : ''}
+            </strong>
+          </div>
+          <div>
+            <span>預估耗時</span>
+            <strong>約 {est.estMinutes} 分鐘</strong>
+          </div>
+          <div className="modeRow">
+            <span>轉寫模式</span>
+            <select
+              aria-label="轉寫模式"
+              value={mode}
+              onChange={(e) => {
+                const next = e.target.value as ModelMode
+                setMode(next)
+                saveMode(next)
+              }}
+            >
+              {MODE_OPTIONS.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          {est.segments > 1 && (
+            <label className="accept paceToggle">
+              <input
+                type="checkbox"
+                checked={paced}
+                onChange={(e) => setPaced(e.target.checked)}
+              />
+              段間冷卻 {COOLDOWN_SECONDS} 秒（自前段送出起算，已含在預估）
+            </label>
+          )}
+        </div>
+      )}
+      {!err && (
+        <div className="privacy">
+          送出後由 Gemini 處理並消耗你的專案額度（實際上限依 AI Studio 帳戶為準），請於 24 小時內回來查看。
+        </div>
+      )}
+      {err ? (
+        <button className="primary full" onClick={reselect}>
+          <FolderOpen />
+          重新選檔
+        </button>
+      ) : active ? (
+        <button
+          className="primary full"
+          disabled={!seconds}
+          onClick={() => start(seconds, paced, mode)}
+        >
+          上傳並轉寫
+        </button>
+      ) : (
+        <button className="primary full" onClick={settings}>
+          <KeyRound />
+          輸入金鑰
+        </button>
+      )}
+    </Modal>
+  )
+}
+const activeJob = 'tingji.active.v1'
+function remember(id?: string) {
+  try {
+    if (id) localStorage.setItem(activeJob, id)
+    else localStorage.removeItem(activeJob)
+  } catch {}
+}
+function App() {
+  const [all, setAll] = useState<Memo[]>([]),
+    [history, hist] = useState(false),
+    [q, query] = useState('')
+  const [key, setKey] = useState(''),
+    [modal, show] = useState(''),
+    [file, preview] = useState<File>()
+  const [job, set] = useState<Memo>(),
+    [blob, audio] = useState<Blob>(),
+    [stage, progress] = useState(-1),
+    [jobStatus, setJobStatus] = useState('')
+  const [error, say] = useState(''),
+    [storageError, warn] = useState(''),
+    [paused, pause] = useState(false),
+    [confirmDeleteJob, setConfirmDeleteJob] = useState(false),
+    [mode, setMode] = useState<ModelMode>(() => getMode()),
+    [fileDriveId, setFileDriveId] = useState(''),
+    [driveUser, setDriveUser] = useState<User | null>(null),
+    [driveToken, setDriveToken] = useState<string | null>(null),
+    [driveFolders, setDriveFolders] = useState<DriveFolders | null>(null),
+    [driveLoading, setDriveLoading] = useState(false),
+    [driveSyncing, setDriveSyncing] = useState(false),
+    [driveNotice, setDriveNotice] = useState(''),
+    [focusPrompt, setFocusPrompt] = useState(false)
+  const picker = useRef<HTMLInputElement>(null)
+  const busy = stage >= 0
+  const driveConnected = !!(driveUser && driveToken && driveFolders)
+  async function refresh(restore = false) {
+    try {
+      const rows = await list()
+      setAll(rows)
+      if (restore) {
+        let id = ''
+        try {
+          id = localStorage.getItem(activeJob) || ''
+        } catch {}
+        const row = rows.find((r) => r.id === id)
+        if (row) await open(row)
+      }
+    } catch {
+      say('無法讀取此瀏覽器的儲存空間。請在獨立視窗開啟網址並允許網站資料。')
+    }
+  }
+  function handleDriveExpired() {
+    clearGoogleToken()
+    clearDriveFolderCache()
+    setDriveToken(null)
+    setDriveFolders(null)
+    setDriveNotice('Google 雲端硬碟登入已過期，請重新登入。')
+    if (modal === 'drive') show('')
+  }
+  async function syncFromDrive(
+    activeToken = driveToken,
+    folders = driveFolders,
+  ) {
+    if (!activeToken || !folders) return
+    setDriveSyncing(true)
+    setDriveNotice('')
+    try {
+      const remote = await listDriveSyncedMemos(activeToken, folders.sync.id)
+      const local = await list()
+      const byId = new Map(local.map((m) => [m.id, m]))
+      const remoteById = new Map(remote.map((r) => [r.id, r]))
+      let pulled = 0
+      let pushed = 0
+      for (const r of remote) {
+        if (r.demo) continue
+        const cur = byId.get(r.id)
+        if (!cur) {
+          await save({ ...r, revision: 0 })
+          pulled++
+        } else if (r.updated > cur.updated) {
+          await save({ ...r, revision: cur.revision })
+          pulled++
+        } else if (cur.updated > r.updated) {
+          const syncId = await syncMemoToDrive(activeToken, folders.sync.id, cur)
+          if (syncId && syncId !== cur.driveSyncId) {
+            await save({ ...cur, driveSyncId: syncId })
+          }
+          pushed++
+        } else if (r.driveSyncId && !cur.driveSyncId) {
+          await save({ ...cur, driveSyncId: r.driveSyncId })
+        }
+      }
+      for (const cur of local) {
+        if (cur.demo || cur.driveSyncId || remoteById.has(cur.id)) continue
+        const syncId = await syncMemoToDrive(activeToken, folders.sync.id, cur)
+        if (syncId) {
+          await save({ ...cur, driveSyncId: syncId })
+          pushed++
+        }
+      }
+      setAll(await list())
+      const total = pulled + pushed
+      setDriveNotice(
+        total > 0
+          ? `已與「${DRIVE_FOLDER_NAME}」同步（載入 ${pulled} 筆、上傳 ${pushed} 筆）。`
+          : `已與「${DRIVE_FOLDER_NAME}」保持同步。`,
+      )
+    } catch (e) {
+      if (e instanceof DriveAuthError) handleDriveExpired()
+      else setDriveNotice(message(e))
+    } finally {
+      setDriveSyncing(false)
+    }
+  }
+  async function initDriveSession(user: User, token: string) {
+    setDriveLoading(true)
+    setDriveNotice('')
+    try {
+      const folders = await ensureDriveFolders(token, user.uid)
+      setDriveFolders(folders)
+      await syncFromDrive(token, folders)
+    } catch (e) {
+      if (e instanceof DriveAuthError) handleDriveExpired()
+      else setDriveNotice(message(e))
+    } finally {
+      setDriveLoading(false)
+    }
+  }
+  async function handleGoogleLogin(openPickerAfter = false) {
+    setDriveLoading(true)
+    setDriveNotice('')
+    say('')
+    try {
+      const { user, token } = await signInGoogle()
+      setDriveUser(user)
+      setDriveToken(token)
+      const folders = await ensureDriveFolders(token, user.uid)
+      setDriveFolders(folders)
+      await syncFromDrive(token, folders)
+      if (openPickerAfter) show('drive')
+    } catch (e) {
+      setDriveNotice(
+        message(e) || '無法完成 Google 登入，請允許彈出視窗後重試。',
+      )
+    } finally {
+      setDriveLoading(false)
+    }
+  }
+  async function handleGoogleLogout() {
+    clearDriveFolderCache()
+    setDriveToken(null)
+    setDriveFolders(null)
+    setDriveUser(null)
+    setDriveNotice('')
+    await signOutGoogle().catch(() => {})
+  }
+  async function syncOneMemo(memo: Memo): Promise<string | undefined> {
+    if (!driveToken || !driveFolders || memo.demo) return undefined
+    try {
+      const syncId = await syncMemoToDrive(driveToken, driveFolders.sync.id, memo)
+      if (syncId && syncId !== memo.driveSyncId) {
+        const current = (await list()).find((x) => x.id === memo.id)
+        if (current) {
+          const updated = await save({ ...current, driveSyncId: syncId })
+          setAll((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))
+        }
+      }
+      return syncId
+    } catch (e) {
+      if (e instanceof DriveAuthError) handleDriveExpired()
+      return undefined
+    }
+  }
+  async function saveFilesToDrive(files: File[]) {
+    if (!driveToken || !driveFolders) throw Error('請先登入 Google 雲端硬碟。')
+    const results: { name: string; webViewLink?: string }[] = []
+    for (const f of files) {
+      try {
+        results.push(
+          await uploadFileToDriveFolder(driveToken, driveFolders.root.id, f),
+        )
+      } catch (e) {
+        if (e instanceof DriveAuthError) handleDriveExpired()
+        throw e
+      }
+    }
+    return results
+  }
+  async function loadAudioFromDrive(driveAudioId: string): Promise<Blob | undefined> {
+    if (!driveToken) throw Error('請先登入 Google 雲端硬碟。')
+    try {
+      const downloaded = await downloadDriveFile(driveToken, {
+        id: driveAudioId,
+        name: job?.filename || 'audio.m4a',
+        mimeType: job?.mime || 'audio/mp4',
+        size: 0,
+      })
+      if (job) {
+        await save({ ...job, hasAudio: true }, downloaded).catch(() => {})
+      }
+      return downloaded
+    } catch (e) {
+      if (e instanceof DriveAuthError) handleDriveExpired()
+      throw e
+    }
+  }
+  useEffect(() => {
+    void refresh(true)
+    const unsubscribe = initGoogleAuth(({ user, token }) => {
+      setDriveUser(user)
+      setDriveToken(token)
+      if (!token) {
+        setDriveFolders(null)
+        return
+      }
+      if (user) void initDriveSession(user, token)
+    })
+    return unsubscribe
+  }, [])
+  useEffect(() => {
+    if (!busy) return
+    const guard = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = true
+    }
+    window.addEventListener('beforeunload', guard)
+    return () => window.removeEventListener('beforeunload', guard)
+  }, [busy])
+  function home() {
+    remember()
+    show('')
+    preview(undefined)
+    hist(false)
+    set(undefined)
+    audio(undefined)
+    say('')
+    warn('')
+    pause(false)
+    setConfirmDeleteJob(false)
+    void refresh()
+  }
+  async function open(j: Memo) {
+    say('')
+    warn('')
+    pause(false)
+    try {
+      const src = await readAudio(j.id).catch(() => undefined)
+      audio(src)
+      set(j)
+      if (!j.demo) remember(j.id)
+      if (j.hasAudio && !src) warn('找不到原始錄音，仍可讀取文字。')
+    } catch {
+      say('此裝置無法載入錄音。')
+    }
+  }
+  async function persist(j: Memo, f?: Blob) {
+    try {
+      return await save(j, f)
+    } catch {
+      if (f) {
+        try {
+          const m = await save({ ...j, hasAudio: false })
+          warn('空間不足，僅保存文字與工作編號，請保留原音。')
+          return m
+        } catch {
+          /* warning below */
+        }
+      }
+      warn('紀錄尚未寫入此裝置。請保持頁面開啟，完成後先匯出。')
+      return j
+    }
+  }
+  async function resolveEffectiveTerms(): Promise<string> {
+    const base = getTerms()
+    if (!driveToken || !driveFolders) return base
+    try {
+      const remote = await readDriveGlossaryFile(driveToken, driveFolders.root.id)
+      return remote ? mergeTerms(base, remote) : base
+    } catch (e) {
+      if (e instanceof DriveAuthError) handleDriveExpired()
+      return base
+    }
+  }
+  async function run(
+    f: File,
+    d: number,
+    demo: boolean,
+    paced = true,
+    selectedMode: ModelMode = mode,
+    driveAudioId = '',
+  ) {
+    progress(0)
+    setJobStatus('')
+    preview(undefined)
+    setFileDriveId('')
+    say('')
+    warn('')
+    pause(false)
+    try {
+      const m = newMemo(f, d, demo)
+      if (!demo) {
+        m.mode = selectedMode
+        if (driveAudioId) m.driveAudioId = driveAudioId
+      }
+      const terms = demo ? '' : await resolveEffectiveTerms()
+      const customPrompt = demo ? '' : getCustomPrompt()
+      const checkpoint = async (j: Memo) => {
+        const result = await persist(j, j.revision ? undefined : f)
+        if (result.revision) remember(result.id)
+        if (!demo) void syncOneMemo(result)
+        return result
+      }
+      let next = demo
+        ? { ...m, ...parseOutput(sampleText, d), phase: 'ready' as const }
+        : await submit(m, f, key, terms, progress, checkpoint, {
+            mode: selectedMode,
+            cooldownMs: paced ? COOLDOWN_SECONDS * 1000 : 0,
+            customPrompt,
+            onStatus: setJobStatus,
+          })
+      if (!demo) {
+        progress(1)
+        next = await maybeAutoSummarize(
+          next,
+          key,
+          terms,
+          setJobStatus,
+          customPrompt,
+        )
+      }
+      audio(f)
+      const saved = await persist(next, next.revision ? undefined : f)
+      if (!demo && saved.revision) remember(saved.id)
+      if (!demo) void syncOneMemo(saved)
+      set(saved)
+    } catch (e) {
+      say(message(e) + ' 請先確認用量，避免重複送件。')
+    } finally {
+      progress(-1)
+      setJobStatus('')
+    }
+  }
+  async function retry(target: Memo, selectedMode: ModelMode = mode) {
+    if (!key) {
+      show('settings')
+      return
+    }
+    if (!blob) {
+      say('找不到原始錄音，請重新選擇檔案。')
+      return
+    }
+    progress(0)
+    setJobStatus('')
+    say('')
+    warn('')
+    pause(false)
+    try {
+      const terms = await resolveEffectiveTerms()
+      const customPrompt = getCustomPrompt()
+      const checkpoint = async (j: Memo) => {
+        const result = await persist(j)
+        if (result.revision) remember(result.id)
+        return result
+      }
+      let next = await retryFailed(
+        target,
+        blob,
+        key,
+        terms,
+        progress,
+        checkpoint,
+        {
+          mode: selectedMode,
+          cooldownMs:
+            target.slices && target.slices.length > 1
+              ? COOLDOWN_SECONDS * 1000
+              : 0,
+          customPrompt,
+          onStatus: setJobStatus,
+        },
+      )
+      progress(1)
+      next = await maybeAutoSummarize(
+        next,
+        key,
+        terms,
+        setJobStatus,
+        customPrompt,
+      )
+      const saved = await persist(next)
+      if (saved.revision) remember(saved.id)
+      set(saved)
+    } catch (e) {
+      say(message(e))
+    } finally {
+      progress(-1)
+      setJobStatus('')
+    }
+  }
+  useEffect(() => {
+    if (busy || job?.phase !== 'running' || !key || paused) return
+    const current = job
+    let stopped = false,
+      pending = false,
+      tid = 0,
+      attempts = 0
+    function schedule(delay: number) {
+      clearTimeout(tid)
+      if (!stopped && !document.hidden) tid = window.setTimeout(loop, delay)
+    }
+    async function loop() {
+      if (stopped || pending || document.hidden) return
+      pending = true
+      try {
+        const next = await poll(current, key)
+        if (stopped) return
+        attempts = 0
+        say('')
+        if (next === current) schedule(12000)
+        else {
+          const finalNext = await maybeAutoSummarize(
+            next,
+            key,
+            await resolveEffectiveTerms(),
+            undefined,
+            getCustomPrompt(),
+          )
+          if (stopped) return
+          const result = await persist(finalNext)
+          if (!stopped) set(result)
+        }
+      } catch (e) {
+        if (!stopped && !document.hidden) {
+          if (
+            ++attempts < 3 &&
+            (e instanceof TypeError ||
+              (e instanceof DOMException && e.name === 'TimeoutError') ||
+              !navigator.onLine)
+          ) {
+            say('連線中斷，將再次查詢原工作。')
+            schedule(6000)
+          } else {
+            pause(true)
+            say(message(e))
+          }
+        }
+      } finally {
+        pending = false
+      }
+    }
+    const wake = () => schedule(0)
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('pageshow', wake)
+    window.addEventListener('online', wake)
+    schedule(1200)
+    return () => {
+      stopped = true
+      clearTimeout(tid)
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('pageshow', wake)
+      window.removeEventListener('online', wake)
+    }
+  }, [busy, job, key, paused])
+  function select(f?: File, driveAudioId = '') {
+    if (!f) return
+    say('')
+    if (!/\.(m4a|mp3|wav)$/i.test(f.name) || !f.size || f.size > 1024 ** 3)
+      return say('請選擇 1 GB 內的 M4A、MP3 或 WAV。')
+    setFileDriveId(driveAudioId)
+    preview(f)
+  }
+  const editor = job?.phase === 'ready'
+  const showList = all
+    .filter((x) => !history || x.name.toLowerCase().includes(q.toLowerCase()))
+    .slice(0, history ? undefined : 3)
+  const records = showList.map((m) => (
+    <button key={m.id} className="file" onClick={() => open(m)}>
+      <AudioLines />
+      <div>
+        <strong>{m.name || '未命名錄音'}</strong>
+        <small>
+          {new Date(m.created).toLocaleString('zh-TW', {
+            month: 'numeric',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })}{' '}
+          · {stamp(m.duration)} ·{' '}
+          {m.demo
+            ? '範例'
+            : (() => {
+                const c = m.slices?.length ? sliceSummary(m.slices) : null
+                if (c && c.ready > 0 && (c.failed > 0 || c.pending > 0))
+                  return `已完成 ${c.ready} / ${c.total} 段`
+                if (m.phase === 'running') return '待收件'
+                if (m.phase === 'failed') return '未完成'
+                if (m.warning) return '需核對'
+                return '已完成'
+              })()}
+        </small>
+      </div>
+      <ChevronRight />
+    </button>
+  ))
+  const settings = (scrollPrompt = false) => {
+    setFocusPrompt(scrollPrompt)
+    show('settings')
+  }
+  return (
+    <div
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault()
+        if (!busy && !job && !modal && !file && !history)
+          select(e.dataTransfer.files[0])
+      }}
+    >
+      <header>
+        <div className="bar">
+          <div className="brand row">
+            <img src="/icon.svg" width="34" alt="" />
+            聽記
+          </div>
+          <div className="row">
+            {!busy && !job && (
+              <button
+                className="link"
+                onClick={() => {
+                  hist(!history)
+                  query('')
+                  void refresh()
+                }}
+              >
+                {history ? (
+                  <>
+                    <ChevronLeft />
+                    首頁
+                  </>
+                ) : (
+                  <>
+                    <History />
+                    我的紀錄
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              className="icon"
+              id="help"
+              aria-label="使用說明"
+              onClick={() => show('help')}
+            >
+              <CircleHelp />
+            </button>
+            {!busy && (
+              <button
+                className="icon"
+                aria-label="設定"
+                onClick={() => settings(false)}
+              >
+                <Settings2 />
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+      {error && (
+        <div className="error" role="alert">
+          {error}
+          <button aria-label="關閉訊息" onClick={() => say('')}>
+            ×
+          </button>
+        </div>
+      )}
+      {busy ? (
+        <main id="job" className="page">
+          <div id="jobBox">
+            <LoaderCircle className="spin" />
+            <h1>
+              {stage < 1
+                ? '上傳中 ' + Math.floor(stage * 100) + '%'
+                : '處理中…'}
+            </h1>
+            <progress max={1} value={stage < 1 ? stage : undefined} />
+            <p>{jobStatus || '完成前請勿關閉視窗'}</p>
+            {jobStatus && <p className="muted">完成前請勿關閉視窗</p>}
+          </div>
+        </main>
+      ) : job && editor ? (
+        <Editor
+          key={job.id}
+          initial={job}
+          source={blob}
+          initialError={storageError}
+          hasKey={!!key}
+          mode={mode}
+          setMode={(next) => {
+            setMode(next)
+            saveMode(next)
+          }}
+          openSettings={() => settings(false)}
+          openPromptSettings={() => settings(true)}
+          onRetryRemaining={(current, selectedMode) =>
+            void retry(current, selectedMode)
+          }
+          consolidate={
+            key
+              ? async (currentMemo) => {
+                  const fullText = transcriptText(currentMemo)
+                  const useTranscript =
+                    !!fullText && fullText.length <= 115000
+                  const payload = useTranscript
+                    ? fullText
+                    : currentMemo.notes.trim() || fullText
+                  const effectiveTerms = await resolveEffectiveTerms()
+                  return consolidate(payload, key, effectiveTerms, {
+                    kind: useTranscript ? 'transcript' : 'notes',
+                    mode:
+                      currentMemo.mode === 'lite'
+                        ? 'lite'
+                        : currentMemo.mode === 'helium'
+                          ? 'helium'
+                          : 'flash',
+                    customPrompt: getCustomPrompt(),
+                  })
+                }
+              : undefined
+          }
+          back={home}
+          driveConnected={driveConnected}
+          onSaveToDrive={driveConnected ? saveFilesToDrive : undefined}
+          onSyncMemo={driveConnected ? syncOneMemo : undefined}
+          onLoadDriveAudio={driveConnected ? loadAudioFromDrive : undefined}
+          erase={async () => {
+            if (driveToken && job.driveSyncId) {
+              await deleteDriveFile(driveToken, job.driveSyncId).catch(() => {})
+            }
+            await remove(job.id)
+            home()
+          }}
+        />
+      ) : job ? (
+        (() => {
+          const counts = job.slices?.length ? sliceSummary(job.slices) : null
+          const canRetry =
+            job.phase === 'failed' ||
+            (!!counts && (counts.failed > 0 || counts.pending > 0))
+          const summaryParts = counts
+            ? [
+                '已完成 ' + counts.ready + ' 段',
+                counts.running ? '處理中 ' + counts.running + ' 段' : '',
+                counts.failed ? '失敗 ' + counts.failed + ' 段' : '',
+                counts.pending ? '待送出 ' + counts.pending + ' 段' : '',
+              ].filter(Boolean)
+            : []
+          return (
+            <main className="page">
+              <div id="jobBox">
+                <AudioLines />
+                <p>{job.name}</p>
+                <h1>
+                  {job.phase === 'failed'
+                    ? '轉寫未完成'
+                    : storageError
+                      ? '尚未確認儲存'
+                      : job.warning
+                        ? '部分內容未送達'
+                        : '已送出轉寫'}
+                </h1>
+                {job.phase === 'running' && (
+                  <p>
+                    {storageError || '可先離開，請於 24 小時內回來查看結果。'}
+                  </p>
+                )}
+                {summaryParts.length > 0 && (
+                  <p className="muted">{summaryParts.join(' · ')}</p>
+                )}
+                {job.warning && <p className="warn jobWarn">{job.warning}</p>}
+                {isQuotaMessage(job.warning) && (
+                  <p className="muted resetHint">
+                    若為每日額度上限，預計於 <b>{formatResetTime()}</b>（太平洋時間 00:00）重置；
+                    {counts && counts.ready > 0
+                      ? '已完成段落已保留，'
+                      : ''}
+                    屆時可開啟此紀錄繼續處理剩餘段落。
+                  </p>
+                )}
+                <div className="stack">
+                  {job.phase === 'running' &&
+                    (!key ? (
+                      <button
+                        className="primary"
+                        onClick={() => settings(false)}
+                      >
+                        輸入金鑰繼續
+                      </button>
+                    ) : paused ? (
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          say('')
+                          pause(false)
+                        }}
+                      >
+                        重新查詢
+                      </button>
+                    ) : (
+                      <p className="tag">查詢中…</p>
+                    ))}
+                  {canRetry &&
+                    (!key ? (
+                      job.phase === 'failed' && (
+                        <button
+                          className="primary"
+                          onClick={() => settings(false)}
+                        >
+                          輸入金鑰繼續
+                        </button>
+                      )
+                    ) : blob ? (
+                      <>
+                        <select
+                          className="modeSelect"
+                          aria-label="重試使用模型"
+                          value={mode}
+                          onChange={(e) => {
+                            const next = e.target.value as ModelMode
+                            setMode(next)
+                            saveMode(next)
+                          }}
+                        >
+                          {MODE_OPTIONS.map((o) => (
+                            <option key={o.id} value={o.id}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          className={job.phase === 'failed' ? 'primary' : 'alt'}
+                          onClick={() => retry(job, mode)}
+                        >
+                          重試失敗段
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <p className="muted">找不到原始錄音，請重新選檔</p>
+                        <button
+                          className="alt"
+                          onClick={() => {
+                            home()
+                            setTimeout(() => picker.current?.click(), 0)
+                          }}
+                        >
+                          <FolderOpen />
+                          重新選檔
+                        </button>
+                      </>
+                    ))}
+                  <button className="alt" onClick={home}>
+                    回首頁
+                  </button>
+              {confirmDeleteJob ? (
+                <div className="row exportButtons">
+                  <button
+                    className="alt"
+                    onClick={() => setConfirmDeleteJob(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="primary"
+                    onClick={async () => {
+                      setConfirmDeleteJob(false)
+                      if (driveToken && job.driveSyncId) {
+                        await deleteDriveFile(driveToken, job.driveSyncId).catch(
+                          () => {},
+                        )
+                      }
+                      await remove(job.id)
+                      home()
+                    }}
+                  >
+                    確認刪除
+                  </button>
+                </div>
+              ) : (
+                <button
+                  className="link danger"
+                  onClick={() => setConfirmDeleteJob(true)}
+                >
+                  刪除紀錄
+                </button>
+              )}
+                </div>
+              </div>
+            </main>
+          )
+        })()
+      ) : history ? (
+        <main className="page">
+          <div className="row spread">
+            <h1>我的紀錄</h1>
+            {driveConnected && (
+              <button
+                type="button"
+                className="link"
+                disabled={driveSyncing}
+                onClick={() => void syncFromDrive()}
+              >
+                {driveSyncing ? '同步中…' : '立即同步'}
+              </button>
+            )}
+          </div>
+          <p className="muted">
+            {driveConnected
+              ? `已連接 Google 雲端硬碟「${DRIVE_FOLDER_NAME}」資料夾（跨裝置同步）`
+              : driveConfigured ? '僅儲存在此瀏覽器 · 登入 Google 雲端硬碟可跨裝置同步' : '僅儲存在此瀏覽器 · 請定期匯出備份'}
+          </p>
+          {driveNotice && <p className="hint">{driveNotice}</p>}
+          <input
+            id="query"
+            value={q}
+            onChange={(e) => query(e.target.value)}
+            placeholder="搜尋標題"
+            aria-label="搜尋標題"
+          />
+          {records.length ? (
+            records
+          ) : (
+            <p className="muted">找不到紀錄</p>
+          )}
+        </main>
+      ) : (
+        <main id="home">
+          <div className="hero">
+            <div id="art" aria-hidden="true" dangerouslySetInnerHTML={banner} />
+            <h1>會議紀錄</h1>
+            <p className="lead">上傳錄音，產出逐字稿與重點</p>
+            <div className="cta">
+              {!driveConfigured ? (
+                <button type="button" className="large primary" onClick={() => picker.current?.click()}>
+                  <FolderOpen /> 從本機裝置選擇錄音
+                </button>
+              ) : driveConnected ? (
+                <button
+                  className="large primary"
+                  disabled={driveLoading}
+                  onClick={() => show('drive')}
+                >
+                  <FolderOpen />
+                  從「{DRIVE_FOLDER_NAME}」選擇錄音
+                </button>
+              ) : (
+                <GoogleSignInButton
+                  label={
+                    driveLoading
+                      ? '連接中…'
+                      : `登入 Google · 連接「${DRIVE_FOLDER_NAME}」`
+                  }
+                  disabled={driveLoading}
+                  onClick={() => void handleGoogleLogin(true)}
+                />
+              )}
+            </div>
+            <div className="secondaryAction">
+              {driveConfigured ? <button
+                type="button"
+                className="link"
+                onClick={() => picker.current?.click()}
+              >
+                從本機裝置選擇錄音
+              </button> : <span className="muted">尚未設定 Google 雲端硬碟</span>}
+            </div>
+            {driveConnected && (
+              <div className="driveStatus">
+                <span>{driveUser?.email}</span>
+                <span>·</span>
+                <button
+                  type="button"
+                  className="link"
+                  disabled={driveSyncing}
+                  onClick={() => void syncFromDrive()}
+                >
+                  {driveSyncing ? '同步中…' : '同步紀錄'}
+                </button>
+                <span>·</span>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => void handleGoogleLogout()}
+                >
+                  登出
+                </button>
+              </div>
+            )}
+            {driveNotice && <p className="hint driveNotice">{driveNotice}</p>}
+            <div className="formats">M4A、MP3、WAV</div>
+            <button className="link key" onClick={() => settings(false)}>
+              <KeyRound />
+              {key
+                ? '已載入金鑰 · 詞庫／Prompt'
+                : vault.remembered()
+                  ? '解鎖金鑰'
+                  : '輸入金鑰'}
+            </button>
+          </div>
+          {!!all.length && (
+            <section id="latest">
+              <h2>最近紀錄</h2>
+              {records}
+            </section>
+          )}
+          <footer>
+            <Lock />
+            請勿上傳機密資料
+          </footer>
+        </main>
+      )}
+      <input
+        ref={picker}
+        hidden
+        type="file"
+        aria-label="選擇音檔"
+        accept=".m4a,.mp3,.wav,audio/mp4,audio/x-m4a,audio/mpeg,audio/wav"
+        onChange={(e) => {
+          select(e.target.files?.[0])
+          e.target.value = ''
+        }}
+      />
+      {modal === 'settings' ? (
+        <Settings
+          active={!!key}
+          mode={mode}
+          focusPrompt={focusPrompt}
+          setMode={(next) => {
+            setMode(next)
+            saveMode(next)
+          }}
+          change={(k) => {
+            setKey(k)
+            pause(false)
+            say('')
+          }}
+          close={() => {
+            setFocusPrompt(false)
+            show('')
+          }}
+        />
+      ) : modal === 'drive' && driveConnected && driveToken && driveFolders ? (
+        <DrivePickerModal
+          token={driveToken}
+          folder={driveFolders.root}
+          onPicked={(picked, driveAudioId) => {
+            show('')
+            select(picked, driveAudioId)
+          }}
+          onLocalPick={() => picker.current?.click()}
+          onAuthExpired={handleDriveExpired}
+          close={() => show('')}
+        />
+      ) : modal === 'help' ? (
+        <Modal title="使用說明" close={() => show('')}>
+          <p>
+            <b>1. 選擇錄音</b>
+            <br />
+            可從本機選取錄音。以下 Google 登入及雲端功能需先設定 Firebase。
+            <br />
+            登入 Google 後，系統會自動建立專屬的「{DRIVE_FOLDER_NAME}」資料夾。把 M4A、MP3 或 WAV 丟進去就能直接挑選轉寫，不用在手機本機層層找檔（也保留本機選檔備用）；若放入「{DRIVE_GLOSSARY_FILENAME}」也會自動合併詞庫。
+          </p>
+          <p>
+            <b>2. 選擇模式與轉寫</b>
+            <br />
+            預設以專寫模型轉逐字稿再由 3.8-Flash 統整；遇額度上限可切換其他模式續傳。可在「設定」調整工程詞庫與統整呈現 Prompt。
+          </p>
+          <p>
+            <b>3. 編輯、匯出與存回「{DRIVE_FOLDER_NAME}」</b>
+            <br />
+            點擊文字即可修改，支援一鍵下載 .txt、分享，或直接存回 Google 雲端硬碟「{DRIVE_FOLDER_NAME}」資料夾。
+          </p>
+          <div className="helpNote">
+            <p>
+              <b>資料存在哪裡？跨裝置怎麼同步？</b>
+              <br />
+              • 登入 Google 後，紀錄會自動備份到你雲端硬碟的「{DRIVE_FOLDER_NAME}／系統同步資料（請勿手動刪除）」資料夾，換手機、平板或電腦登入同一個 Google 帳號即可同步；匯出檔則直接存在「{DRIVE_FOLDER_NAME}」資料夾，兩層資料夾內都會自動附上用途說明檔。
+              <br />
+              • 未登入時，資料只存在目前裝置的瀏覽器（IndexedDB／localStorage），聽記伺服器不會保存任何檔案。清除瀏覽器資料或換裝置會看不到，建議定期匯出備份。
+            </p>
+            <p>
+              <b>可以放到背景自己跑嗎？</b>
+              <br />
+              上傳與切段時需要保持畫面開啟，否則手機／平板系統會暫停瀏覽器。檔案已送出到 Google 後，雲端會在背景繼續轉寫，這時鎖屏或切換 App 都沒關係，回來會自動取回結果。
+            </p>
+            <p>
+              <b>手機／平板如何存到指定資料夾？</b>
+              <br />
+              登入 Google 後可直接一鍵存進「{DRIVE_FOLDER_NAME}」資料夾；若用本機下載，網頁版無法自動指定路徑，可點「分享 → 儲存到檔案」手動選擇位置。
+            </p>
+          </div>
+          <div className="row spread">
+            <span className="muted">聽記 V02</span>
+            {!busy && !job && (
+              <button
+                className="link"
+                onClick={() => {
+                  show('')
+                  void sample()
+                    .then((f) => run(f, 5.515, true))
+                    .catch((e) => say(message(e)))
+                }}
+              >
+                <Play />
+                體驗範例（不使用額度）
+              </button>
+            )}
+          </div>
+        </Modal>
+      ) : file ? (
+        <Preview
+          file={file}
+          active={!!key}
+          mode={mode}
+          setMode={(next) => {
+            setMode(next)
+            saveMode(next)
+          }}
+          close={() => {
+            preview(undefined)
+            setFileDriveId('')
+          }}
+          settings={() => settings(false)}
+          reselect={() => {
+            preview(undefined)
+            setFileDriveId('')
+            if (driveConnected) show('drive')
+            else setTimeout(() => picker.current?.click(), 0)
+          }}
+          start={(d, paced, selectedMode) =>
+            run(file, d, false, paced, selectedMode, fileDriveId)
+          }
+        />
+      ) : null}
+    </div>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)
