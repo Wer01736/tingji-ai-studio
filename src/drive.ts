@@ -1,4 +1,5 @@
 import type { Memo } from './model'
+import { cloudMemo, lineage, versionOf } from './syncVersion'
 
 export const DRIVE_FOLDER_NAME = '聽記'
 export const DRIVE_SYNC_FOLDER_NAME = '系統同步資料（請勿手動刪除）'
@@ -73,6 +74,7 @@ async function driveFetch(
   headers.set('Authorization', 'Bearer ' + token)
   const r = await fetch(url, { ...init, headers })
   if (r.status === 401) throw new DriveAuthError()
+  if (r.status === 412) throw new DriveSyncConflict()
   if (!r.ok) {
     let detail = ''
     try {
@@ -419,99 +421,122 @@ function isSafeMemo(x: unknown): x is Memo {
     typeof m.id === 'string' &&
     m.id.length > 0 &&
     typeof m.name === 'string' &&
-    typeof m.duration === 'number' &&
-    Array.isArray(m.parts) &&
-    typeof m.notes === 'string' &&
+    typeof m.filename === 'string' &&
+    Number.isFinite(m.duration) && Number.isFinite(m.created) &&
+    Array.isArray(m.parts) && m.parts.every((p) => !!p && typeof p.words === 'string') &&
+    typeof m.notes === 'string' && typeof m.warning === 'string' &&
+    typeof m.done === 'boolean' &&
+    (m.phase === 'ready' || m.phase === 'running' || m.phase === 'failed') &&
     typeof m.updated === 'number'
   )
 }
 
-export async function listDriveSyncedMemos(
-  token: string,
-  syncFolderId: string,
-): Promise<Memo[]> {
+export class DriveSyncConflict extends Error {
+  constructor(message = '雲端紀錄已由其他裝置變更，已保留本機內容。') {
+    super(message)
+    this.name = 'DriveSyncConflict'
+  }
+}
+
+type SyncFile = { id: string; name: string }
+async function listSyncFiles(token: string, folderId: string, id?: string): Promise<SyncFile[]> {
   const q = [
-    `'${escapeDriveQuery(syncFolderId)}' in parents`,
-    `trashed = false`,
-    `name contains '${SYNC_SUFFIX}'`,
+    `'${escapeDriveQuery(folderId)}' in parents`,
+    'trashed = false',
+    id ? `name = '${escapeDriveQuery(id + SYNC_SUFFIX)}'` : `name contains '${SYNC_SUFFIX}'`,
   ].join(' and ')
   const params = new URLSearchParams({
-    q,
-    fields: 'files(id,name,modifiedTime)',
-    orderBy: 'modifiedTime desc',
-    pageSize: '100',
+    q, fields: 'nextPageToken,files(id,name)', pageSize: '100',
   })
-  const r = await driveFetch(`${DRIVE_API}/files?${params}`, token)
-  const data = await r.json()
-  const files: { id: string; name: string }[] = data?.files || []
+  const files: SyncFile[] = []
+  do {
+    const res = await driveFetch(`${DRIVE_API}/files?${params}`, token)
+    const data = await res.json()
+    files.push(...(data.files || []).filter((f: SyncFile) => f.name.endsWith(SYNC_SUFFIX)))
+    if (!data.nextPageToken) break
+    params.set('pageToken', data.nextPageToken)
+  } while (true)
+  return files
+}
+
+async function readSyncFile(token: string, file: SyncFile): Promise<{ memo: Memo; etag?: string }> {
+  const res = await driveFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(file.id)}?alt=media`, token,
+  )
+  const raw = await res.json()
+  if (!isSafeMemo(raw) || file.name !== raw.id + SYNC_SUFFIX)
+    throw new DriveSyncConflict('同步檔格式或紀錄 ID 不符，已停止覆寫。')
+  // Never trust device-local bookkeeping from a remote document.
+  const { syncOwner: _owner, syncBase: _base, syncPending: _pending, ...memo } = raw
+  return { memo: { ...memo, driveSyncId: file.id }, etag: res.headers.get('ETag') || undefined }
+}
+
+export async function readDriveMemo(token: string, folderId: string, id: string) {
+  const files = await listSyncFiles(token, folderId, id)
+  if (files.length > 1) throw new DriveSyncConflict('發現重複的同步檔，已停止覆寫。')
+  return files.length ? readSyncFile(token, files[0]) : undefined
+}
+
+export async function listDriveSyncedMemos(token: string, folderId: string): Promise<Memo[]> {
+  const files = await listSyncFiles(token, folderId)
   const memos: Memo[] = []
+  const ids = new Set<string>()
   for (const f of files) {
-    try {
-      const contentRes = await driveFetch(
-        `${DRIVE_API}/files/${encodeURIComponent(f.id)}?alt=media`,
-        token,
-      )
-      const parsed = await contentRes.json()
-      if (isSafeMemo(parsed)) {
-        memos.push({ ...parsed, driveSyncId: f.id })
-      }
-    } catch (e) {
-      if (e instanceof DriveAuthError) throw e
-    }
+    const { memo } = await readSyncFile(token, f)
+    if (ids.has(memo.id)) throw new DriveSyncConflict('發現重複的同步檔，已停止覆寫。')
+    ids.add(memo.id)
+    memos.push(memo)
   }
   return memos
 }
 
+/** Update by record ID, and verify the remote base before writing. */
 export async function syncMemoToDrive(
   token: string,
   syncFolderId: string,
   memo: Memo,
+  expected?: Memo,
 ): Promise<string> {
   const filename = `${memo.id}${SYNC_SUFFIX}`
-  let fileId = memo.driveSyncId
-  if (!fileId) {
-    const q = [
-      `'${escapeDriveQuery(syncFolderId)}' in parents`,
-      `name = '${escapeDriveQuery(filename)}'`,
-      `trashed = false`,
-    ].join(' and ')
-    const findParams = new URLSearchParams({ q, fields: 'files(id)', pageSize: '1' })
-    const found = await driveFetch(`${DRIVE_API}/files?${findParams}`, token)
-    const foundData = await found.json()
-    fileId = foundData?.files?.[0]?.id
-  }
-
-  const payload = JSON.stringify({ ...memo, driveSyncId: fileId || undefined })
-  const blob = new Blob([payload], { type: 'application/json' })
-
+  const current = await readDriveMemo(token, syncFolderId, memo.id)
+  if (!!current !== !!expected ||
+      (current && expected && (current.memo.driveSyncId !== expected.driveSyncId ||
+        await versionOf(current.memo) !== await versionOf(expected))))
+    throw new DriveSyncConflict()
+  const fileId = current?.memo.driveSyncId
+  const history = current
+    ? Array.from(new Set([await versionOf(current.memo), ...lineage(current.memo)])).slice(0, 64)
+    : []
+  const shared = cloudMemo({ ...memo, driveSyncId: fileId }, history)
+  const blob = new Blob([JSON.stringify(shared)], { type: 'application/json' })
+  let writtenId: string
   if (fileId) {
     const params = new URLSearchParams({ uploadType: 'media', fields: 'id' })
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    // Use the provider's conditional write token if exposed by the API/CORS.
+    if (current?.etag) headers['If-Match'] = current.etag
     const r = await driveFetch(
-      `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(fileId)}?${params}`,
-      token,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: blob,
-      },
+      `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(fileId)}?${params}`, token,
+      { method: 'PATCH', headers, body: blob },
     )
     const data = await r.json()
-    return data?.id || fileId
+    writtenId = data?.id || fileId
+    if (writtenId !== fileId) throw new DriveSyncConflict('同步檔 ID 發生異常。')
+  } else {
+    const { body, boundary } = buildMultipartBody(
+      { name: filename, parents: [syncFolderId], mimeType: 'application/json' }, blob,
+    )
+    const params = new URLSearchParams({ uploadType: 'multipart', fields: 'id' })
+    const r = await driveFetch(`${DRIVE_UPLOAD_API}/files?${params}`, token, {
+      method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
+    })
+    writtenId = (await r.json())?.id
+    if (!writtenId) throw Error('同步紀錄至 Google 雲端硬碟失敗。')
   }
-
-  const { body, boundary } = buildMultipartBody(
-    { name: filename, parents: [syncFolderId], mimeType: 'application/json' },
-    blob,
-  )
-  const params = new URLSearchParams({ uploadType: 'multipart', fields: 'id' })
-  const r = await driveFetch(`${DRIVE_UPLOAD_API}/files?${params}`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-    body,
-  })
-  const data = await r.json()
-  if (!data?.id) throw Error('同步紀錄至 Google 雲端硬碟失敗。')
-  return data.id
+  // Never acknowledge a write until the remote file can be read back.
+  const verified = await readSyncFile(token, { id: writtenId, name: filename })
+  if (await versionOf(verified.memo) !== await versionOf(memo)) throw new DriveSyncConflict()
+  return writtenId
 }
 
 export async function deleteDriveFile(
