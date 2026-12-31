@@ -16,7 +16,6 @@ import {
   Download,
   Trash2,
   FileText,
-  AudioLines,
   X,
   Copy,
   MoreHorizontal,
@@ -26,13 +25,12 @@ import {
 import { MODE_OPTIONS, type Memo, type ModelMode, stamp } from './model'
 import { save } from './db'
 import {
-  archive,
+  type Selection,
   baseName,
   build,
-  hasText,
   hasWords,
 } from './exports'
-import { sliceSummary } from './gemini'
+import { sliceSummary, nextUnfinished } from './gemini'
 import { formatResetTime, isQuotaMessage } from './quota'
 
 export function Modal({
@@ -92,255 +90,138 @@ function download(f: File) {
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
-function Export({
-  m,
-  source,
-  notes,
-  driveConnected,
-  onSaveToDrive,
-  close,
+function OutputActions({
+  m, flush, onSaveToDrive,
 }: {
   m: Memo
-  source?: Blob
-  notes: boolean
-  driveConnected?: boolean
-  onSaveToDrive?: (
-    files: File[],
-  ) => Promise<{ name: string; webViewLink?: string }[]>
-  close: () => void
+  flush: () => Promise<boolean>
+  onSaveToDrive?: Props['onSaveToDrive']
 }) {
-  const [sel, set] = useState({
-    notes: !!m.notes.trim() && (notes || !hasWords(m)),
-    words: hasWords(m) && (!notes || !m.notes.trim()),
-    audio: false,
-  })
-  const [msg, say] = useState(''),
-    [driveLink, setDriveLink] = useState(''),
-    [busy, wait] = useState(false),
-    [zip, setZip] = useState<File>()
-  const { files, text } = useMemo(
-    () => build(m, source, { ...sel, format: 'txt' }),
-    [m, source, sel],
-  )
-  const dual = files.length > 1
-  const textSelected = sel.notes || sel.words
-  const canShareFiles = !!files.length && !!navigator.canShare?.({ files })
-  const canShareText =
-    !canShareFiles && !sel.audio && !!text && typeof navigator.share === 'function'
-  const share = canShareFiles || canShareText
-  const extLabel = '.txt'
-  async function dl() {
-    if (!dual) {
-      download(files[0])
-      say('已下載 ' + files[0].name)
-      return
-    }
-    if (zip) {
-      download(zip)
-      say('已下載 ' + zip.name)
-      return
-    }
-    wait(true)
-    try {
-      const z = await archive(files, baseName(m), (v) =>
-        say('正在打包 ' + v + '%'),
-      )
-      setZip(z)
-      say('已備妥，若未下載可再按一次。')
-      download(z)
-    } catch {
-      say('打包失敗，請分開下載。')
-    } finally {
-      wait(false)
-    }
+  const [selection, select] = useState<Selection>({ words: true, notes: false })
+  const [open, setOpen] = useState(false)
+  const [busy, wait] = useState(false)
+  const [msg, say] = useState('')
+  const [links, setLinks] = useState<{ name: string; webViewLink?: string }[]>([])
+  const words = hasWords(m)
+  const notes = !!m.notes.trim()
+  const chosen = { words: selection.words && words, notes: selection.notes && notes }
+  const disabled = busy || !(chosen.words || chosen.notes)
+  const choose = (key: keyof Selection) => {
+    select({ ...selection, [key]: !selection[key] })
+    setLinks([])
+    say('')
   }
-  async function saveDrive() {
-    if (!onSaveToDrive || !files.length) return
-    wait(true)
-    setDriveLink('')
-    try {
-      let target: File[] = files
-      if (dual) {
-        const z =
-          zip ||
-          (await archive(files, baseName(m), (v) =>
-            say('正在打包 ' + v + '%'),
-          ))
-        setZip(z)
-        target = [z]
-      }
-      say('正在存到 Google 雲端硬碟「聽記」資料夾…')
-      const uploaded = await onSaveToDrive(target)
-      const first = uploaded[0]
-      if (first?.webViewLink) setDriveLink(first.webViewLink)
-      say(`已存至 Google 雲端硬碟「聽記」：${first?.name || target[0].name}`)
-    } catch (e) {
-      say((e as Error).message || '存到 Google 雲端硬碟失敗，請重試。')
-    } finally {
-      wait(false)
-    }
+  function selected() {
+    void flush()
+    return build(m, chosen)
   }
-  async function shareNow() {
-    if (!files.length) return
+  function downloadAll() {
+    const { files } = selected()
+    files.forEach(download)
+    if (files.length > 1) {
+      say('若瀏覽器只下載一份，可在這裡分別下載。')
+      setOpen(true)
+    } else say('已要求下載 ' + files[0].name)
+  }
+  async function share() {
+    const { files, text } = selected()
     try {
-      if (canShareFiles) {
+      if (typeof navigator.share === 'function' && navigator.canShare?.({ files })) {
         await navigator.share({ files, title: baseName(m) })
-        say('已保留選項，可以再次分享。')
         return
       }
-      if (typeof navigator.share === 'function' && text && !sel.audio) {
-        await navigator.share({ title: baseName(m), text })
-        say('已以文字方式開啟分享。')
+      if (text && typeof navigator.share === 'function') {
+        await navigator.share({ text, title: baseName(m) })
         return
       }
     } catch (e) {
       if ((e as Error).name === 'AbortError') return
-      if (canShareFiles && typeof navigator.share === 'function' && text && !sel.audio) {
-        try {
-          await navigator.share({ title: baseName(m), text })
-          say('已改用文字方式開啟分享。')
-          return
-        } catch (err) {
-          if ((err as Error).name === 'AbortError') return
-        }
-      }
-      say('此環境無法直接分享，請改用下載或複製文字。')
-      return
     }
-    if (text && !sel.audio) {
-      try {
-        await navigator.clipboard.writeText(text)
-        say('此瀏覽器不支援直接分享，已複製文字。')
-        return
-      } catch {
-        /* fall through */
-      }
-    }
-    say('此瀏覽器不支援直接分享，請先下載後再傳送。')
+    say('此裝置無法直接分享所選檔案，請先下載或存到雲端硬碟。')
+    setOpen(true)
   }
-  function pick(
-    k: keyof typeof sel,
-    label: string,
-    description: string,
-    ok: boolean,
-  ) {
+  async function saveDrive() {
+    if (!onSaveToDrive || disabled) return
+    const { files } = selected()
+    wait(true)
+    say('正在儲存…')
+    setLinks([])
+    try {
+      const result = await onSaveToDrive(files)
+      setLinks(result)
+      say('已存到 Google 雲端硬碟「聽記」。')
+    } catch (e) {
+      say((e as Error).message || '儲存失敗，請重試。')
+    } finally {
+      wait(false)
+    }
+  }
+  function checks() {
     return (
-      <label className="choice">
-        <span className="tile">
-          {k === 'audio' ? <AudioLines /> : <FileText />}
-        </span>
-        <span className="optionLabel">
-          <b>{label}</b>
-          <small>{description}</small>
-        </span>
-        <input
-          type="checkbox"
-          checked={sel[k]}
-          disabled={!ok || busy}
-          onChange={() => {
-            set({ ...sel, [k]: !sel[k] })
-            setZip(undefined)
-            say('')
-          }}
-        />
-      </label>
+      <div className="outputChoices" role="group" aria-label="匯出內容">
+        <label><input type="checkbox" checked={chosen.words} disabled={!words || busy}
+          onChange={() => choose('words')} />逐字稿</label>
+        <label><input type="checkbox" checked={chosen.notes} disabled={!notes || busy}
+          onChange={() => choose('notes')} />會議統整</label>
+      </div>
     )
   }
+  const output = useMemo(
+    () => open ? build(m, { words: selection.words && words, notes: selection.notes && notes }) : null,
+    [open, m, selection, words, notes],
+  )
   return (
-    <Modal title="匯出與分享" close={close}>
-      <p className="muted">選擇要匯出的內容（純文字 .txt）</p>
-      <div className="choices">
-        {pick(
-          'notes',
-          '會議統整',
-          m.stale ? '逐字稿已變更，請核對' : '重點、決議與待辦',
-          !!m.notes.trim(),
-        )}
-        {pick(
-          'words',
-          '逐字稿',
-          m.warning ? '部分內容待核對' : '含時間標記',
-          hasWords(m),
-        )}
-        {pick(
-          'audio',
-          '原始錄音',
-          source ? (source.size / 1e6).toFixed(2) + ' MB' : '無錄音檔',
-          !!source,
-        )}
+    <>
+      <div className="actions outputBar">
+        {checks()}
+        {!open && msg && <small role="status">{msg}</small>}
+        <div className="outputButtons">
+          <button type="button" className="alt quickBtn" disabled={disabled} onClick={downloadAll}>
+            <Download />下載
+          </button>
+          <button type="button" className="alt quickBtn" disabled={disabled} onClick={share}>
+            <Share2 />分享
+          </button>
+          <button type="button" className="primary" disabled={disabled}
+            onClick={() => { say(''); setLinks([]); setOpen(true) }}>
+            <FileText />匯出
+          </button>
+        </div>
       </div>
-      <p className="muted" role="status">
-        {msg ||
-          (!files.length
-            ? '請選擇內容'
-            : dual
-              ? textSelected
-                ? extLabel + ' 和原始錄音'
-                : '原始錄音'
-              : files[0].name)}
-      </p>
-      <div className="row exportButtons">
-        <button
-          className="primary"
-          disabled={!files.length || busy}
-          onClick={dl}
-        >
-          <Download />
-          {dual ? '下載 ZIP' : sel.audio ? '下載錄音' : '下載 ' + extLabel}
-        </button>
-        <button
-          className="alt"
-          disabled={!files.length || busy}
-          onClick={shareNow}
-        >
-          <Share2 />
-          分享
-        </button>
-      </div>
-      {driveConnected && onSaveToDrive && (
-        <button
-          type="button"
-          className="alt full driveSaveBtn"
-          disabled={!files.length || busy}
-          onClick={() => void saveDrive()}
-        >
-          <CloudUpload />
-          存到 Google 雲端硬碟「聽記」
-        </button>
+      {open && output && (
+        <Modal title="匯出" close={() => { if (!busy) { setOpen(false); say('') } }}>
+          {checks()}
+          {chosen.notes && m.stale && <p className="warn">逐字稿已修改，請核對統整。</p>}
+          {output.files.map((f) => (
+            <button key={f.name} className="link fileDownload" disabled={busy} onClick={() => download(f)}>
+              <Download />{f.name}
+            </button>
+          ))}
+          <div className="row exportButtons">
+            <button className="primary" disabled={disabled} onClick={downloadAll}><Download />下載</button>
+            <button className="alt" disabled={disabled} onClick={share}><Share2 />分享</button>
+          </div>
+          {onSaveToDrive && (
+            <button className="alt full driveSaveBtn" disabled={disabled} onClick={saveDrive}>
+              <CloudUpload />存到 Google 雲端硬碟
+            </button>
+          )}
+          {output.text && (
+            <button className="link" disabled={busy} onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(output.text)
+                say('已複製文字')
+              } catch { say('無法複製，請改用下載。') }
+            }}><Copy />複製文字</button>
+          )}
+          {msg && <p className="muted" role="status">{msg}</p>}
+          {links.map((link) => link.webViewLink && (
+            <a className="driveFolderLink" key={link.webViewLink} href={link.webViewLink}
+               target="_blank" rel="noopener noreferrer"><ExternalLink />{link.name}</a>
+          ))}
+        </Modal>
       )}
-      {driveLink && (
-        <a
-          className="driveFolderLink"
-          href={driveLink}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <ExternalLink />
-          開啟剛儲存的檔案
-        </a>
-      )}
-      {text && !sel.audio && (
-        <button
-          className="link"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(text)
-              say('已複製文字')
-            } catch {
-              say('無法複製，請下載 .txt。')
-            }
-          }}
-        >
-          <Copy />
-          複製文字
-        </button>
-      )}
-      <p className="muted">
-        {share
-          ? '手機／平板可點「分享 → 儲存到檔案」自選資料夾。'
-          : '若無法直接分享，請先下載 .txt 或複製文字後再傳送。'}
-      </p>
-    </Modal>
+    </>
   )
 }
 
@@ -472,59 +353,12 @@ export default function Editor({
     [loadingDriveAudio, setLoadingDriveAudio] = useState(false)
   const toastTimer = useRef<number>(0)
   const [status, info] = useState(initialError ? '尚未儲存' : '已存於此瀏覽器')
-  const hasContent = hasText(m)
   function flash(message: string) {
     setToast(message)
     clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => setToast(''), 2600)
   }
   useEffect(() => () => clearTimeout(toastTimer.current), [])
-  function quickExport() {
-    const current = latest.current
-    if (!hasText(current)) return
-    void flush()
-    try {
-      const { files } = build(current, audio, {
-        notes: !!current.notes.trim(),
-        words: hasWords(current),
-        audio: false,
-        format: 'txt',
-      })
-      if (!files.length) return
-      download(files[0])
-      flash('已匯出 ' + files[0].name)
-    } catch (e) {
-      flash((e as Error).message || '匯出失敗，請重試。')
-    }
-  }
-  async function quickShare() {
-    const current = latest.current
-    if (!hasText(current)) return
-    void flush()
-    try {
-      const { files, text } = build(current, audio, {
-        notes: !!current.notes.trim(),
-        words: hasWords(current),
-        audio: false,
-        format: 'txt',
-      })
-      if (files.length && navigator.canShare?.({ files })) {
-        await navigator.share({ files, title: baseName(current) })
-        return
-      }
-      if (text && typeof navigator.share === 'function') {
-        await navigator.share({ title: baseName(current), text })
-        return
-      }
-      show('export')
-      flash('請在這裡下載或複製文字後分享。')
-    } catch (e) {
-      if ((e as Error).name !== 'AbortError') {
-        show('export')
-        flash('此環境無法直接分享，請改用下載或複製文字。')
-      }
-    }
-  }
   const count = useMemo(
     () =>
       m.parts.reduce(
@@ -557,14 +391,14 @@ export default function Editor({
     set(next)
     info('儲存中…')
   }
-  function flush(clear = false) {
+  function flush(clear = false, original?: Blob) {
     const target = latest.current
     return (queue.current = queue.current.then(async () => {
-      if (target === saved.current && !clear) return true
+      if (target === saved.current && !clear && !original) return true
       try {
         const row = await save(
           { ...target, revision: rev.current },
-          clear ? null : undefined,
+          clear ? null : original,
         )
         rev.current = row.revision
         saved.current = target
@@ -688,7 +522,7 @@ export default function Editor({
                 onPlay={() => play(true)}
                 onPause={() => play(false)}
                 onTimeUpdate={(e) => seek(e.currentTarget.currentTime)}
-                onError={() => err('此瀏覽器無法解碼音檔，可匯出原音。')}
+                onError={() => err('此瀏覽器無法播放原音，仍可閱讀文字。')}
               />
               <div className="row spread">
                 <span className="tag">
@@ -809,6 +643,8 @@ export default function Editor({
                   try {
                     const loaded = await onLoadDriveAudio(m.driveAudioId!)
                     if (loaded) {
+                      update({ ...latest.current, hasAudio: true })
+                      await flush(false, loaded)
                       setAudio(loaded)
                       flash('已從「聽記」載入原音')
                     }
@@ -826,18 +662,21 @@ export default function Editor({
           {(() => {
             const counts = m.slices?.length ? sliceSummary(m.slices) : null
             const remaining = counts ? counts.failed + counts.pending : 0
+            const index = nextUnfinished(m.slices)
+            const failed = m.slices?.[index]?.failure
             if (remaining <= 0) return null
             const quotaHit = isQuotaMessage(m.warning)
             return (
-              <div className="resumeBar">
+              <div className="resumeBar" role="alert">
                 <div className="resumeText">
-                  <b>
+                  <b>{failed ? '第 ' + (index + 1) + ' 段未完成，已暫停' : '轉寫已暫停'}</b>
+                  <span>
                     已完成 {counts!.ready} / {counts!.total} 段，尚餘 {remaining} 段未完成
-                  </b>
+                  </span>
                   <span className="muted">
                     {quotaHit
                       ? `若為每日額度上限，預計於 ${formatResetTime()}（太平洋 00:00）重置；屆時可回來續傳。`
-                      : '已完成的段落已保存，可隨時續傳剩餘段落。'}
+                      : failed || '可從未完成的段落繼續。'}
                   </span>
                 </div>
                 {!hasKey && openSettings ? (
@@ -872,16 +711,21 @@ export default function Editor({
                       className="alt"
                       disabled={busy}
                       onClick={async () => {
-                        await flush()
-                        onRetryRemaining(latest.current, mode)
+                        wait(true)
+                        if (await flush())
+                          onRetryRemaining({ ...latest.current, revision: rev.current }, mode)
+                        wait(false)
                       }}
                     >
-                      續傳剩餘 {remaining} 段
+                      {failed ? '重新轉寫第 ' + (index + 1) + ' 段' : '從第 ' + (index + 1) + ' 段繼續'}
                     </button>
                   </div>
                 ) : (
                   <span className="muted">找不到原始錄音，無法續傳</span>
                 )}
+                <button className="link" disabled={busy || !!initialError} onClick={async () => {
+                  if (await flush()) back()
+                }}>稍後繼續</button>
               </div>
             )
           })()}
@@ -1029,53 +873,13 @@ export default function Editor({
               </div>
             </>
           )}
-          <div className="actions">
-            <button
-              type="button"
-              className="alt quickBtn"
-              disabled={!hasContent}
-              onClick={quickExport}
-            >
-              <Download />
-              下載
-            </button>
-            <button
-              type="button"
-              className="alt quickBtn"
-              disabled={!hasContent}
-              onClick={quickShare}
-            >
-              <Share2 />
-              分享
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                void flush()
-                show('export')
-              }}
-            >
-              <FileText />
-              匯出
-            </button>
-          </div>
+          <OutputActions m={m} flush={flush} onSaveToDrive={driveConnected ? onSaveToDrive : undefined} />
         </section>
       </div>
       {toast && (
         <div id="toast" role="status" aria-live="polite">
           {toast}
         </div>
-      )}
-      {modal === 'export' && (
-        <Export
-          m={m}
-          source={audio}
-          notes={notes}
-          driveConnected={driveConnected}
-          onSaveToDrive={onSaveToDrive}
-          close={() => show('')}
-        />
       )}
       {leavePrompt && (
         <Modal title="尚未儲存" close={() => setLeavePrompt(false)}>

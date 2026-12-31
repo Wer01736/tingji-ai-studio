@@ -69,11 +69,16 @@ export type Slice = WindowSpec & {
   taskMode?: ModelMode
   result?: Transcript
   failure?: string
+  partial?: Transcript
 }
 export const TOKENS_PER_SECOND = 32
 export const SEGMENT_SECONDS = 900
 export const EST_CHARS_PER_MINUTE = 240
+export const INTERVALS = [0, 10, 15, 30, 50, 65] as const
 export const COOLDOWN_SECONDS = 65
+export function validInterval(value: number) {
+  return INTERVALS.some((n) => n === value) ? value : COOLDOWN_SECONDS
+}
 export function plan(seconds: number, bytes = 0): WindowSpec[] {
   // Use 15-minute segments to keep verbatim output sharp and reduce truncation or drift.
   const n = Math.max(
@@ -89,32 +94,27 @@ export function plan(seconds: number, bytes = 0): WindowSpec[] {
 export function estimateQuota(
   seconds: number,
   bytes = 0,
-  paced = true,
+  intervalSeconds = COOLDOWN_SECONDS,
+  mode: ModelMode = 'transcribe',
 ) {
   const windows = plan(seconds, bytes)
   const segments = windows.length
-  const audioTokens = Math.max(0, Math.round(seconds * TOKENS_PER_SECOND))
+  // Model-specific audio estimate only. Prompts and overlap are additional.
+  const rate = mode === 'transcribe' ? 25 : TOKENS_PER_SECOND
+  const audioTokens = Math.max(0, Math.round(seconds * rate))
   const tokensPerSegment = Math.round(audioTokens / segments)
   const minutesPerSegment = Math.round((seconds / segments / 60) * 10) / 10
   const estChars = Math.max(0, Math.round((seconds / 60) * EST_CHARS_PER_MINUTE))
-  const cooldownTotalMin =
-    segments > 1 && paced ? ((segments - 1) * COOLDOWN_SECONDS) / 60 : 0
-  const estMinutesLow = Math.max(
-    1,
-    Math.ceil(segments * 0.8 + cooldownTotalMin * 0.9),
-  )
-  const estMinutesHigh = Math.max(
-    estMinutesLow + 1,
-    Math.ceil(segments * 2.2 + cooldownTotalMin),
-  )
-  const estMinutes =
-    estMinutesHigh >= 15
-      ? Math.ceil(estMinutesHigh / 10) * 10
-      : estMinutesHigh >= 10
-        ? Math.ceil(estMinutesHigh / 5) * 5
-        : estMinutesHigh
+  // Waiting overlaps processing. The last segment has no following gap.
+  const intervalMinutes = validInterval(intervalSeconds) / 60
+  const estimate = (perSegment: number) =>
+    Math.ceil(perSegment + (segments - 1) * Math.max(perSegment, intervalMinutes))
+  const estMinutesLow = estimate(.8)
+  const estMinutesHigh = Math.max(estMinutesLow + 1, estimate(2.2))
+  const estMinutes = estMinutesHigh
   return {
     segments,
+    rate,
     audioTokens,
     tokensPerSegment,
     minutesPerSegment,
@@ -267,21 +267,25 @@ export function parseTranscriptOnly(
     warning: incomplete ? '未確認轉寫完成，已保留收到的文字。' : '',
   }
 }
-export function merge(slices: Slice[]): Transcript {
+export function merge(
+  slices: Slice[],
+  onPart?: (outputIndex: number, source: Part) => void,
+): Transcript {
   const parts: Part[] = [],
     summaries: string[] = [],
     alerts: string[] = []
   let done = true
   for (const s of slices) {
     const label = stamp(s.start) + '–' + stamp(s.end)
-    if (!s.result) {
+    if (!s.result && !s.partial) {
       done = false
       alerts.push(label + ' ' + (s.failure || '尚未收到結果'))
       parts.push({ start: s.start, words: '〔此段缺少逐字稿，請核對原音〕' })
       continue
     }
-    const r = s.result
-    if (!r.done) done = false
+    const r = s.result ?? s.partial!
+    if (!s.result && s.failure) alerts.push(label + ' ' + s.failure)
+    if (!s.result || !r.done) done = false
     if (r.warning) alerts.push(label + ' ' + r.warning)
     if (r.notes)
       summaries.push((slices.length > 1 ? '【' + label + '】\n' : '') + r.notes)
@@ -290,6 +294,7 @@ export function merge(slices: Slice[]): Transcript {
     const prev = parts.at(-1)
     for (const [i, p] of r.parts.entries()) {
       if (p.start == null) {
+        onPart?.(parts.length, p)
         parts.push({ ...p })
         continue
       }
@@ -305,6 +310,7 @@ export function merge(slices: Slice[]): Transcript {
         prev.words.trim() === p.words.trim()
       )
         continue
+      onPart?.(parts.length, p)
       parts.push({
         ...p,
         start: Math.max(s.start, Math.min(t, Math.floor(s.end))),

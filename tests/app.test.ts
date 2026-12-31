@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { api } from '../server/gemini.mjs'
 import { parseOutput, newMemo, sampleText, stamp } from '../src/model.ts'
-import { build, archive } from '../src/exports.ts'
+import { build } from '../src/exports.ts'
 const bytes = readFileSync('public/sample.m4a')
 const file = new File([new Uint8Array(bytes)], '範例.m4a', {
   type: 'audio/mp4',
@@ -43,39 +43,29 @@ test('缺尾、空白、非遞增標記與空結果', () => {
   assert.throws(() => newMemo(file, 0))
   assert.equal(newMemo(file, 7300).duration, 7300)
 })
-test('七種複選、原始檔內容、繁中 TXT 和 ZIP', async () => {
-  for (let i = 1; i <= 7; i++) {
-    const { files, text } = build(memo, file, {
-      notes: !!(i & 1),
-      words: !!(i & 2),
-      audio: !!(i & 4),
-    })
-    assert.equal(files.length, (i & 3 ? 1 : 0) + (i & 4 ? 1 : 0))
-    assert.equal(text.includes('負責人'), !!(i & 1))
-    assert.equal(text.includes('[00:02]'), !!(i & 2))
-    if (i & 4)
-      assert.deepEqual(Buffer.from(await files.at(-1)!.arrayBuffer()), bytes)
-    if (i & 3)
-      assert.equal(
-        Buffer.from(await files[0].arrayBuffer()).readUIntBE(0, 3),
-        0xefbbbf,
-      )
-    if (i === 7)
-      assert.equal(
-        Buffer.from(
-          await (await archive(files, 'test')).arrayBuffer(),
-        ).readUInt32LE(0),
-        0x04034b50,
-      )
+test('兩種文字可單選或複選，保留原始檔名、繁中及時間標記', async () => {
+  const renamed = { ...memo, name: '另一個標題', filename: '錄音.12月.m4a' }
+  for (const words of [true, false]) {
+    for (const notes of [true, false]) {
+      const { files, text } = build(renamed, { notes, words })
+      assert.deepEqual(files.map(f => f.name), [
+        ...(words ? ['錄音.12月-逐字稿.txt'] : []),
+        ...(notes ? ['錄音.12月-會議統整.txt'] : []),
+      ])
+      if (files.length !== 1) assert.equal(text, '')
+      for (const f of files) {
+        assert.equal(f.type, 'text/plain')
+        assert.equal(Buffer.from(await f.arrayBuffer()).readUIntBE(0, 3), 0xefbbbf)
+        const body = await f.text()
+        assert.equal(body.includes('負責人'), f.name.includes('統整'))
+        assert.equal(body.includes('[00:02]'), f.name.includes('逐字稿'))
+        if (files.length === 1) assert.equal(body.trim(), text)
+      }
+    }
   }
 })
-test('匯出 .markdown 檔名、格式、無 BOM、MIME 與音檔 ZIP 打包', async () => {
-  const both = build(memo, file, {
-    notes: true,
-    words: true,
-    audio: false,
-    format: 'markdown',
-  })
+test('既有 Markdown 格式與時間標記仍可讀取', async () => {
+  const both = build(memo, { notes: true, words: true, format: 'markdown' })
   assert.equal(both.files.length, 1)
   assert.match(both.files[0].name, /\.markdown$/)
   assert.equal(both.files[0].type, 'text/markdown')
@@ -86,18 +76,6 @@ test('匯出 .markdown 檔名、格式、無 BOM、MIME 與音檔 ZIP 打包', a
   assert.match(content, /## 會議統整/)
   assert.match(content, /## 完整逐字稿/)
   assert.match(content, /\*\*\[00:02\]\*\* Please send the report on Friday\./)
-
-  const withAudio = build(memo, file, {
-    notes: true,
-    words: true,
-    audio: true,
-    format: 'markdown',
-  })
-  assert.equal(withAudio.files.length, 2)
-  assert.match(withAudio.files[0].name, /\.markdown$/)
-  assert.deepEqual(Buffer.from(await withAudio.files[1].arrayBuffer()), bytes)
-  const zip = await archive(withAudio.files, 'md-test')
-  assert.equal(Buffer.from(await zip.arrayBuffer()).readUInt32LE(0), 0x04034b50)
 })
 test('同源伺服器、分段上傳、詞庫、背景收件、配額錯誤及金鑰隔離', async () => {
   const real = globalThis.fetch
@@ -222,29 +200,11 @@ test('TXT 匯出在 stale 與 warning 時附帶核對提示，且保留原檔名
     ...newMemo(sameDateFile, 5.515),
     ...parseOutput(sampleText, 5.515),
   }
-  assert.equal(sameMemo.name, '20261230')
-  assert.equal(
-    build(sameMemo, sameDateFile, { notes: true, words: true, audio: false }).files[0].name,
-    '20261230-匯總.txt',
-  )
-  assert.equal(
-    build(sameMemo, sameDateFile, { notes: true, words: false, audio: false }).files[0].name,
-    '20261230-會議統整.txt',
-  )
-  assert.equal(
-    build(sameMemo, sameDateFile, { notes: false, words: true, audio: false }).files[0].name,
-    '20261230-逐字稿.txt',
-  )
-
-  const flagged = { ...memo, stale: true, warning: '部分段落需核對' }
-  const { text } = build(flagged, file, {
-    notes: true,
-    words: true,
-    audio: false,
-    format: 'txt',
-  })
-  assert.match(text, /【會議統整】\n※ 逐字稿有變更，請核對統整。/)
-  assert.match(text, /【完整逐字稿】\n※ 部分內容待核對原音。/)
+  const flagged = { ...sameMemo, stale: true, warning: '部分段落需核對' }
+  const { files } = build(flagged, { notes: true, words: true })
+  assert.deepEqual(files.map(f => f.name), ['20261230-逐字稿.txt', '20261230-會議統整.txt'])
+  assert.match(await files[0].text(), /^※ 部分內容待核對原音。/)
+  assert.match(await files[1].text(), /^※ 逐字稿有變更，請核對統整。/)
 })
 test('8 MiB 分段協商：2 MiB+2 單段送出、8 MiB+2 雙段正確送出且階段錯誤不外洩金鑰', async () => {
   const { submit, collect, sliceSummary } = await import('../src/gemini.ts')
@@ -403,12 +363,17 @@ test('8 MiB 分段協商：2 MiB+2 單段送出、8 MiB+2 雙段正確送出且�
 })
 test('兩小時 token 估算與 /api/consolidate 純文字整合路由', async () => {
   const { estimateQuota } = await import('../src/model.ts')
-  const paced = estimateQuota(7200, 0, true)
-  const unpaced = estimateQuota(7200, 0, false)
+  const paced = estimateQuota(7200, 0, 65, 'flash')
+  const unpaced = estimateQuota(7200, 0, 0, 'flash')
+  assert.equal(estimateQuota(900, 0).audioTokens, 22500)
+  assert.equal(estimateQuota(900, 9 * 1024 ** 2).segments, 1)
+  assert.equal(estimateQuota(900, 65 * 1024 ** 2).segments, 2)
   assert.equal(paced.segments, 8)
   assert.equal(paced.audioTokens, 230400)
   assert.equal(paced.tokensPerSegment, 28800)
-  assert.equal(paced.estMinutes, 30)
+  assert.equal(paced.estMinutesHigh, 18)
+  assert.equal(paced.estMinutesLow, 9)
+  assert.equal(unpaced.estMinutesLow, 7)
   assert.ok(paced.estMinutesLow > unpaced.estMinutesLow)
 
   const quotaMod = await import('../src/quota.ts')

@@ -16,11 +16,13 @@ import {
 import type { WindowSpec } from './model'
 
 // Remux whole compressed frames. Keep the original and only one working clip in memory.
-export async function* split(file: File, windows: WindowSpec[]) {
-  if (windows.length === 1) {
-    yield { blob: file, offset: 0 }
-    return
-  }
+export async function* split(
+  file: File,
+  windows: WindowSpec[],
+  sourceEnd = windows.at(-1)?.end,
+) {
+  // A retry can request just one window in the middle of the recording.
+  // Only the caller knows whether the entire original file is wanted.
   const input = new Input({
     source: new BlobSource(file),
     formats: [MP4, MP3, WAVE, QTFF],
@@ -57,7 +59,7 @@ export async function* split(file: File, windows: WindowSpec[]) {
         last = offset
       for await (const p of sink.packets(packet)) {
         const t = p.timestamp - first
-        if (t >= w.end && w !== windows.at(-1)) break
+        if (t >= w.end && w.end !== sourceEnd) break
         await source.add(
           p.clone({ timestamp: p.timestamp - packet.timestamp }),
           count++ ? undefined : { decoderConfig },

@@ -107,7 +107,18 @@ function received(part: Slice, reply: Reply, mode?: ModelMode): Slice {
               reply.incomplete,
               s.offset,
             )
-      return { ...s, taskMode: activeMode, result }
+      // Treat explicit truncation and an empty transcript as retryable. A
+      // formatting warning alone (for example a long silence) is not a failure.
+      const readable = result.parts.some((p) => p.words.trim())
+      if (reply.incomplete || !readable || result.warning.includes('未確認轉寫完成')) {
+        return {
+          ...s,
+          taskMode: activeMode,
+          partial: readable ? result : s.partial,
+          failure: readable ? '轉寫中斷，已保留收到的文字。' : '未收到可用的逐字稿。',
+        }
+      }
+      return { ...s, taskMode: activeMode, result, partial: undefined }
     } catch {
       return { ...s, taskMode: activeMode, failure: '無法讀取這段文字。' }
     }
@@ -136,7 +147,12 @@ export function collect(m: Memo, slices: Slice[]): Memo {
     }
   }
   const merged = merge(slices)
-  if (counts.ready > 0) {
+  if (m.notes && m.slices && m.notes !== merge(m.slices).notes) {
+    // Keep a hand-edited summary, but flag that the transcript has changed.
+    merged.notes = m.notes
+    base.stale = true
+  }
+  if (counts.ready > 0 || slices.some((s) => s.partial)) {
     return {
       ...base,
       ...merged,
@@ -159,6 +175,7 @@ export type RunOptions = {
   cooldownMs?: number
   customPrompt?: string
   onStatus?: (label: string) => void
+  onSlices?: (slices: Slice[], active: number) => void
 }
 async function waitCooldown(
   targetTime: number,
@@ -167,12 +184,32 @@ async function waitCooldown(
 ) {
   while (Date.now() < targetTime) {
     const left = Math.ceil((targetTime - Date.now()) / 1000)
-    onStatus?.(labelPrefix + ' · 冷卻等待 ' + left + ' 秒後送出')
+    onStatus?.(labelPrefix + ' · 再等 ' + left + ' 秒開始上傳')
     await new Promise((resolve) =>
       setTimeout(resolve, Math.min(1000, Math.max(50, targetTime - Date.now()))),
     )
   }
 }
+// Recheck on return to the page. A hidden tab is not a failed request.
+function waitForPoll() {
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer)
+      if (typeof document !== 'undefined')
+        document.removeEventListener('visibilitychange', wake)
+      resolve()
+    }
+    const wake = () => { if (!document.hidden) finish() }
+    const timer = setTimeout(finish, 5000)
+    if (typeof document !== 'undefined')
+      document.addEventListener('visibilitychange', wake)
+  })
+}
+
+export function nextUnfinished(slices: Slice[] = []) {
+  return slices.findIndex((s) => !s.result && !s.task)
+}
+
 async function runPendingSlices(
   m: Memo,
   f: Blob,
@@ -186,71 +223,92 @@ async function runPendingSlices(
   const mode: ModelMode = options.mode || m.mode || 'flash'
   const cooldownMs = Math.max(0, options.cooldownMs || 0)
   const onStatus = options.onStatus
-  const slices = initialSlices.map((s) => ({ ...s }))
+  // Bring corrections in the partial editor back to their source slices.
+  // Work on a copy so a failed upload never mutates a saved record.
+  const slices = structuredClone(initialSlices)
+  if (m.slices && m.parts.length) {
+    merge(slices, (index, source) => {
+      const edited = m.parts[index]
+      if (edited) source.words = edited.words
+    })
+  }
   const todo = slices
     .map((s, idx) => (!s.result && !s.task ? idx : -1))
     .filter((idx) => idx >= 0)
-  if (!todo.length) return collect({ ...m, mode }, slices)
+  // A restored record may already have a live job. Never upload it again.
+  if (slices.some((s) => s.task) || !todo.length)
+    return collect({ ...m, mode }, slices)
   const windows = slices.map(({ start, end }) => ({ start, end }))
   const sourceFile =
     f instanceof File
       ? f
       : new File([f], m.filename || 'audio.m4a', { type: m.mime })
   const todoWindows = todo.map((i) => windows[i])
-  const clips =
-    windows.length === 1
-      ? (async function* () {
-          yield { blob: sourceFile, offset: 0 }
-        })()
-      : (await import('./split')).split(sourceFile, todoWindows)
+  async function* pendingClips() {
+    if (windows.length === 1) {
+      yield { blob: sourceFile, offset: 0 }
+      return
+    }
+    yield* (await import('./split')).split(sourceFile, todoWindows, m.duration)
+  }
+  const clips = pendingClips()
   let n = 0
-  let lastSubmitAt = 0
-  for await (const clip of clips) {
-    const i = todo[n]
-    const label = '第 ' + (i + 1) + ' / ' + windows.length + ' 段'
-    if (n > 0 && cooldownMs > 0 && lastSubmitAt > 0) {
-      await waitCooldown(lastSubmitAt + cooldownMs, label, onStatus)
-    }
-    progress(n / todo.length)
-    onStatus?.(label + ' · 上傳中')
-    const part: Slice = {
-      ...slices[i],
-      offset: clip.offset,
-      failure: undefined,
-      task: undefined,
-      taskMode: mode,
-    }
-    try {
-      lastSubmitAt = Date.now()
+  let lastStarted: number | undefined
+  const snapshot = () => collect({ ...m, mode }, [...slices])
+  const status = (i: number) => '第 ' + (i + 1) + ' / ' + windows.length + ' 段'
+  options.onSlices?.([...slices], todo[0])
+  try {
+    for await (const clip of clips) {
+      const i = todo[n]
+      const label = status(i)
+      const part: Slice = {
+        ...slices[i], offset: clip.offset, failure: undefined, taskMode: mode,
+      }
+      slices[i] = part
+      options.onSlices?.([...slices], i)
+      if (lastStarted !== undefined && cooldownMs > 0)
+        await waitCooldown(lastStarted + cooldownMs, label, onStatus)
+      onStatus?.(label + ' · 上傳中')
+      lastStarted = Date.now()
       const reply = await sendClip(
-        m,
-        clip.blob,
-        part,
-        key,
-        terms,
-        (p) => {
-          progress((n + p) / todo.length)
-          onStatus?.(
-            p < 1
-              ? label + ' · 上傳 ' + Math.floor(p * 100) + '%'
-              : label + ' · 送出轉寫中',
-          )
-        },
-        mode,
-        options.customPrompt,
+        m, clip.blob, part, key, terms,
+        (p) => onStatus?.(label + (p < 1 ? ' · 上傳 ' + Math.floor(p * 100) + '%' : ' · 送出轉寫中')),
+        mode, options.customPrompt,
       )
       slices[i] = received(part, reply, mode)
+      if (slices[i].task) {
+        // Save the ID before waiting, including the last or only segment.
+        m = await checkpoint(snapshot())
+        options.onSlices?.([...slices], i)
+        onStatus?.(label + ' · 轉寫中')
+        while (slices[i].task) {
+          await waitForPoll()
+          try {
+            const next = await post<Reply>('poll', key, { id: slices[i].task })
+            slices[i] = received(slices[i], next, mode)
+          } catch {
+            // Query failed, not necessarily the job. Hand the saved ID to
+            // the normal reconnect UI. Never fall through to another upload.
+            return snapshot()
+          }
+        }
+      }
+      if (!slices[i].result) break
       n++
+      progress(sliceSummary(slices).ready / slices.length)
       if (n < todo.length) {
-        m = await checkpoint(collect({ ...m, mode }, [...slices]))
-        if (reply.state === 'failed') break
+        options.onSlices?.([...slices], todo[n])
+        onStatus?.(status(todo[n]) + ' · 準備音檔')
+        m = await checkpoint(snapshot())
       }
-    } catch (e) {
-      slices[i] = {
-        ...part,
-        failure: e instanceof Error ? e.message : '無法確認送件，請檢查用量。',
-      }
-      break
+    }
+  } catch (e) {
+    // Includes remux errors raised by the iterator before the next clip.
+    const i = todo[n]
+    if (i === undefined || slices[i].task) return snapshot()
+    slices[i] = {
+      ...slices[i],
+      failure: e instanceof Error ? e.message : '無法確認送件，請檢查用量。',
     }
   }
   return collect({ ...m, mode }, slices)

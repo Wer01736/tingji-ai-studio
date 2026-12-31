@@ -1409,12 +1409,130 @@ label input[type='password'],
   font-weight: 560;
   text-align: right;
 }
-.paceToggle {
-  margin: 6px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-  font-size: 0.86rem;
-  color: #d8d5e8;
+.intervalSetting {
+  container-type: inline-size;
+  border-block: 1px solid var(--line);
+  padding: 12px 0;
+}
+.intervalRow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.intervalScale {
+  min-width: 0;
+  flex: 1;
+}
+.intervalScale input {
+  display: block;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--lav);
+}
+.intervalScale input:focus-visible {
+  outline: 2px solid var(--lav);
+}
+.intervalScale > div {
+  display: flex;
+  justify-content: space-between;
+  margin-inline: 8px;
+  color: var(--muted);
+  font-size: .78rem;
+}
+.intervalScale span {
+  width: 20px;
+  margin: 0 -10px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.intervalScale .selected, .intervalRow output {
+  color: var(--lav);
+  font-weight: 650;
+}
+.intervalRow output {
+  min-width: 46px;
+  text-align: right;
+}
+.intervalRow .modeSelect {
+  display: none;
+  width: auto;
+  margin: 0 0 0 auto;
+}
+@container (max-width: 330px) {
+  .intervalRow .modeSelect { display: block; }
+  .intervalScale, .intervalRow output { display: none; }
+}
+.segmentList {
+  padding: 0;
+  margin: 18px 0;
+  list-style: none;
+  overflow: auto;
+  max-height: 30svh;
+  font-size: .88rem;
+  background: var(--panel);
+  border-radius: 14px;
+}
+.segmentList li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 10px 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+}
+.segmentList li + li { border-top: 1px solid var(--line); }
+.segmentList .active { color: var(--lav); }
+.segmentList .failed { color: #f7be83; }
+.segmentList .finished strong { color: #88dbc2; }
+.actions.outputBar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-top: 5px;
+}
+.outputButtons, .outputChoices {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+}
+.outputChoices {
+  gap: clamp(16px, 6vw, 38px);
+}
+.outputChoices label {
+  cursor: pointer;
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 40px;
+  font-size: .95rem;
+}
+.outputChoices label:has(:disabled) { opacity: .45; cursor: default; }
+.outputChoices input {
+  margin: 0;
+  width: 19px;
+  height: 19px;
+  accent-color: var(--lav);
+}
+.outputChoices input:focus-visible { outline: 2px solid var(--lav); }
+.outputBar small, .link.fileDownload {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: center;
+}
+.link.fileDownload {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  font-size: .9rem;
+}
+@media (max-width: 360px) {
+  .outputButtons { gap: 5px; }
+  .outputButtons button svg { display: none; }
 }
 .resetHint {
   margin-top: 10px;
