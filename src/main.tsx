@@ -11,9 +11,9 @@ import {
   Play,
   CircleHelp,
   KeyRound,
-  LoaderCircle,
 } from 'lucide-react'
 import { art } from './art'
+import { SegmentProgress } from './RecordingPanels'
 import { list, readAudio, save, remove } from './db'
 import {
   consolidate,
@@ -154,21 +154,6 @@ function IntervalSetting() {
       </div>
       <div className="hint">從上一段開始上傳起算。0 秒代表轉寫完成後直接接下一段。</div>
     </div>
-  )
-}
-
-function SegmentList({ slices, active = -1 }: { slices?: Slice[]; active?: number }) {
-  if (!slices || slices.length < 2) return null
-  return (
-    <ol className="segmentList" aria-label="轉寫進度">
-      {slices.map((s, i) => (
-        <li key={s.start} className={s.result ? 'finished' : s.failure ? 'failed' : i === active || s.task ? 'active' : ''}>
-          <span>第 {i + 1} 段</span>
-          <span>{stamp(s.start)}–{stamp(s.end)}</span>
-          <strong>{s.result ? '已完成' : s.failure ? '未完成' : s.task ? '轉寫中' : i === active ? '準備中' : '待送出'}</strong>
-        </li>
-      ))}
-    </ol>
   )
 }
 
@@ -635,6 +620,7 @@ function App() {
     [stage, progress] = useState(-1),
     [jobStatus, setJobStatus] = useState(''),
     [segments, setSegments] = useState<{ slices: Slice[]; active: number }>()
+  const savingFailure = segments?.active === -1
   const trackSegments = (slices: Slice[], active: number) => setSegments({ slices, active })
   const [error, say] = useState(''),
     [storageError, warn] = useState(''),
@@ -1191,16 +1177,16 @@ function App() {
       {busy ? (
         <main id="job" className="page">
           <div id="jobBox">
-            <LoaderCircle className="spin" />
-            <h1>
-              {stage < 1
-                ? '轉寫進度 ' + Math.floor(stage * 100) + '%'
-                : '處理中…'}
-            </h1>
-            <progress max={1} value={stage < 1 ? stage : undefined} />
-            <p role="status">{jobStatus || '完成前請勿關閉視窗'}</p>
+            <SegmentProgress
+              running={!savingFailure}
+              stage={savingFailure ? undefined : stage}
+              heading={savingFailure ? '轉寫失敗，已暫停' :
+                stage < 1 ? '轉寫進度 ' + Math.floor(stage * 100) + '%' : '處理中…'}
+              status={savingFailure ? '正在儲存進度…' : jobStatus || '完成前請勿關閉視窗'}
+              slices={segments?.slices}
+              active={segments?.active}
+            />
             {storageError && <p role="alert" className="warn">{storageError}</p>}
-            {stage < 1 && <SegmentList slices={segments?.slices} active={segments?.active} />}
             {jobStatus && <p className="muted">完成前請勿關閉視窗</p>}
           </div>
         </main>
@@ -1262,41 +1248,27 @@ function App() {
           const counts = job.slices?.length ? sliceSummary(job.slices) : null
           const unfinished = nextUnfinished(job.slices)
           const canRetry = job.phase !== 'running' && (job.phase === 'failed' || unfinished >= 0)
-          const summaryParts = counts
-            ? [
-                '已完成 ' + counts.ready + ' 段',
-                counts.running ? '處理中 ' + counts.running + ' 段' : '',
-                counts.failed ? '失敗 ' + counts.failed + ' 段' : '',
-                counts.pending ? '待送出 ' + counts.pending + ' 段' : '',
-              ].filter(Boolean)
-            : []
+          const checking = job.phase === 'running' && !!key && !paused
+          const failed = !!job.slices?.[unfinished]?.failure
+          const heading = canRetry
+            ? unfinished >= 0
+              ? '第 ' + (unfinished + 1) + (failed ? ' 段失敗，已暫停' : ' 段尚未送出')
+              : '轉寫未完成'
+            : checking ? '查詢轉寫進度' : '已暫停查詢'
           return (
             <main className="page">
               <div id="jobBox">
-                <AudioLines />
-                <p>{job.name}</p>
-                <h1>
-                  {canRetry
-                    ? (unfinished >= 0 ? '第 ' + (unfinished + 1) + ' 段未完成，已暫停' : '轉寫未完成')
-                    : storageError
-                      ? '尚未確認儲存'
-                      : job.warning
-                        ? '部分內容未送達'
-                        : '已送出轉寫'}
-                </h1>
-                {job.phase === 'running' && (
-                  <p>正在確認已送出的轉寫，暫時不會上傳下一段。</p>
-                )}
-                {summaryParts.length > 0 && (
-                  <p className="muted">{summaryParts.join(' · ')}</p>
-                )}
-                <SegmentList slices={job.slices} />
+                <SegmentProgress
+                  running={checking}
+                  heading={heading}
+                  status={counts ? job.name + ' · 已完成 ' + counts.ready + ' / ' + counts.total + ' 段' : job.name}
+                  slices={job.slices}
+                />
                 {canRetry && !job.hasAudio && <p className="warn">尚未保存原音，請保留原始錄音以便續傳。</p>}
                 {storageError && <p role="alert" className="warn">{storageError}</p>}
-                {canRetry && !storageError && <p>進度已儲存，可從「我的紀錄」接續。</p>}
-                {job.warning && <p role="alert" className="warn jobWarn">
-                  {canRetry && unfinished >= 0 ? (job.slices?.[unfinished]?.failure || '尚有段落未送出。') : job.warning}
-                </p>}
+                {job.warning && !counts?.failed && !counts?.pending && (
+                  <p role="alert" className="warn jobWarn">{job.warning}</p>
+                )}
                 {isQuotaMessage(job.warning) && (
                   <p className="muted resetHint">
                     若為每日額度上限，預計於 <b>{formatResetTime()}</b>（太平洋時間 00:00）重置；
@@ -1337,32 +1309,11 @@ function App() {
                           輸入金鑰繼續
                         </button>
                     ) : blob ? (
-                      <>
-                        <select
-                          className="modeSelect"
-                          aria-label="重試使用模型"
-                          value={mode}
-                          onChange={(e) => {
-                            const next = e.target.value as ModelMode
-                            setMode(next)
-                            saveMode(next)
-                          }}
-                        >
-                          {MODE_OPTIONS.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          className="primary"
-                          onClick={() => retry(job, mode)}
-                        >
-                          {unfinished < 0 ? '重試失敗段' : job.slices?.[unfinished]?.failure
-                            ? '重新轉寫第 ' + (unfinished + 1) + ' 段'
-                            : '從第 ' + (unfinished + 1) + ' 段繼續'}
-                        </button>
-                      </>
+                      <button className="primary" onClick={() => retry(job, mode)}>
+                        {unfinished < 0 ? '重試失敗段' : failed
+                          ? '重新轉寫第 ' + (unfinished + 1) + ' 段'
+                          : '從第 ' + (unfinished + 1) + ' 段繼續'}
+                      </button>
                     ) : (
                       <>
                         <p className="muted">找不到原始錄音，請重新選檔</p>
@@ -1378,12 +1329,26 @@ function App() {
                         </button>
                       </>
                     ))}
-                  {job.phase === 'ready' && (
-                    <button className="alt" onClick={() => setReviewPartial(true)}>檢視已收到的文字</button>
-                  )}
                   <button className="alt" onClick={home} disabled={!!storageError && canRetry}>
                     {canRetry ? '稍後繼續' : '回首頁'}
                   </button>
+                  {canRetry && !storageError && <p className="muted">進度已儲存，可從「我的紀錄」接續。</p>}
+                  {canRetry && key && blob && (
+                    <label className="retryMode">
+                      重試使用模型
+                      <select className="modeSelect" value={mode}
+                        onChange={(e) => {
+                          const next = e.target.value as ModelMode
+                          setMode(next)
+                          saveMode(next)
+                        }}>
+                        {MODE_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {job.phase === 'ready' && (
+                    <button className="link" onClick={() => setReviewPartial(true)}>檢視已收到的文字</button>
+                  )}
               {confirmDeleteJob ? (
                 <div className="row exportButtons">
                   <button

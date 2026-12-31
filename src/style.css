@@ -777,9 +777,12 @@ dialog::backdrop {
   gap: 13px;
   background: #ffffff03;
   border: 1px solid #ffffff1a;
-  min-height: 78px;
-  padding: 12px 15px;
+  width: 100%;
+  min-height: 72px;
+  padding: 10px 15px;
   border-radius: 16px;
+  text-align: left;
+  touch-action: manipulation;
   cursor: pointer;
 }
 .choice:has(input:checked) {
@@ -791,6 +794,7 @@ dialog::backdrop {
   cursor: default;
 }
 .choice .tile {
+  flex-shrink: 0;
   width: 38px;
   height: 38px;
   display: grid;
@@ -804,12 +808,13 @@ dialog::backdrop {
   min-width: 0;
 }
 .optionLabel b {
-  font-weight: 570;
+  font-size: 1.03rem;
+  font-weight: 600;
 }
 .choice small {
   display: block;
   margin-top: 2px;
-  font-size: 0.825rem;
+  font-size: 0.875rem;
 }
 .choice input {
   appearance: none;
@@ -818,8 +823,9 @@ dialog::backdrop {
   border-radius: 7px;
   padding: 0;
   margin: 0;
-  width: 23px;
-  height: 23px;
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
   cursor: inherit;
   display: grid;
   place-items: center;
@@ -1318,7 +1324,7 @@ label input[type='password'],
   min-height: 36px;
 }
 .endMark {
-  scroll-margin-bottom: calc(100px + env(safe-area-inset-bottom));
+  scroll-margin-bottom: calc(254px + env(safe-area-inset-bottom));
   padding-block: 10px;
 }
 .transcriptInfo button,
@@ -1463,6 +1469,33 @@ label input[type='password'],
   .intervalRow .modeSelect { display: block; }
   .intervalScale, .intervalRow output { display: none; }
 }
+.segmentProgress { text-align: center; }
+.segmentProgress .spin { color: var(--lav); }
+.segmentProgress .pausedIcon {
+  width: 40px;
+  height: 40px;
+  margin: 20px auto;
+  color: #ff929d;
+}
+.segmentProgress h1 { margin: 10px 0; font-size: 1.52rem; }
+.segmentProgress p { color: var(--muted); overflow-wrap: anywhere; }
+#jobBox .stack > button { justify-content: center; }
+#jobBox .retryMode {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: .88rem;
+  text-align: left;
+}
+.retryMode .modeSelect {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  min-height: 44px;
+  color: #f7f6ff;
+}
 .segmentList {
   padding: 0;
   margin: 18px 0;
@@ -1474,51 +1507,48 @@ label input[type='password'],
   border-radius: 14px;
 }
 .segmentList li {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  padding: 10px 12px;
+  gap: 4px 8px;
+  padding: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  flex-wrap: wrap;
+  overflow-wrap: anywhere;
 }
 .segmentList li + li { border-top: 1px solid var(--line); }
-.segmentList .active { color: var(--lav); }
-.segmentList .failed { color: #f7be83; }
-.segmentList .finished strong { color: #88dbc2; }
+.segmentList .active { color: var(--lav); background: #bca1ff12; }
+.segmentList .failed {
+  color: #ff9da5;
+  background: #fb50691a;
+  box-shadow: inset 4px 0 #ff697c;
+}
+.segmentList .failed strong { color: #ffabb3; }
+.segmentList .failureDetail {
+  grid-column: 1 / -1;
+  font-size: .86rem;
+  color: #ffd0d5;
+  text-align: left;
+}
 .actions.outputBar {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  padding-top: 5px;
+  gap: 12px;
+  padding-top: 12px;
 }
-.outputButtons, .outputChoices {
+.outputButtons {
   display: flex;
-  justify-content: center;
   align-items: center;
   gap: 10px;
 }
-.outputChoices {
-  gap: clamp(16px, 6vw, 38px);
+@media (max-height: 760px) {
+  .actions.outputBar { position: static; }
 }
-.outputChoices label {
-  cursor: pointer;
-  display: inline-flex;
-  gap: 8px;
-  align-items: center;
-  min-height: 40px;
-  font-size: .95rem;
+#content:has(textarea:focus) .actions.outputBar { position: static; }
+@media (max-width: 360px) {
+  .segmentList li { padding: 11px 9px; font-size: .83rem; }
 }
-.outputChoices label:has(:disabled) { opacity: .45; cursor: default; }
-.outputChoices input {
-  margin: 0;
-  width: 19px;
-  height: 19px;
-  accent-color: var(--lav);
-}
-.outputChoices input:focus-visible { outline: 2px solid var(--lav); }
-.outputBar small, .link.fileDownload {
+.outputBar > small, .link.fileDownload {
   overflow-wrap: anywhere;
   white-space: normal;
   text-align: center;

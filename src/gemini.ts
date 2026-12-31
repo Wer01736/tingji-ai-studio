@@ -311,6 +311,8 @@ async function runPendingSlices(
       failure: e instanceof Error ? e.message : '無法確認送件，請檢查用量。',
     }
   }
+  // Show a confirmed failure immediately, even if syncing the checkpoint takes time.
+  if (n < todo.length && slices[todo[n]].failure) options.onSlices?.([...slices], -1)
   return collect({ ...m, mode }, slices)
 }
 export async function submit(

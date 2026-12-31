@@ -163,13 +163,19 @@ test('第二段雲端失敗就停。重開紀錄後從第二段續跑並保留�
     }
     throw Error('不該執行 ' + url)
   })
+  const visible: { active: number; failed?: string }[] = []
   const run = (record: import('../src/model.ts').Memo) => retryFailed(
     record, voice, 'test', '', () => {}, async (j) => {
       if (j.slices?.[1].task) saved.push(j.slices[1].task)
       return j
-    }, { cooldownMs: 0 },
+    }, {
+      cooldownMs: 0,
+      onSlices: (slices, active) => visible.push({ active, failed: slices[1].failure }),
+    },
   )
   const stopped = await run(m)
+  assert.deepEqual(visible.at(-1), { active: -1, failed: '雲端處理逾時' })
+  assert.ok(visible.every(s => s.active < 2))
   assert.deepEqual(saved, ['second'])
   assert.equal(sent, 2)
   assert.equal(calls.at(-1), '/api/poll')

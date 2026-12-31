@@ -24,6 +24,7 @@ import {
 } from 'lucide-react'
 import { MODE_OPTIONS, type Memo, type ModelMode, stamp } from './model'
 import { save } from './db'
+import { ExportChoices } from './RecordingPanels'
 import {
   type Selection,
   baseName,
@@ -156,16 +157,10 @@ function OutputActions({
       wait(false)
     }
   }
-  function checks() {
-    return (
-      <div className="outputChoices" role="group" aria-label="匯出內容">
-        <label><input type="checkbox" checked={chosen.words} disabled={!words || busy}
-          onChange={() => choose('words')} />逐字稿</label>
-        <label><input type="checkbox" checked={chosen.notes} disabled={!notes || busy}
-          onChange={() => choose('notes')} />會議統整</label>
-      </div>
-    )
-  }
+  const checks = (
+    <ExportChoices chosen={chosen} available={{ words, notes }} busy={busy}
+      stale={m.stale} warning={!!m.warning} onToggle={choose} />
+  )
   const output = useMemo(
     () => open ? build(m, { words: selection.words && words, notes: selection.notes && notes }) : null,
     [open, m, selection, words, notes],
@@ -173,7 +168,7 @@ function OutputActions({
   return (
     <>
       <div className="actions outputBar">
-        {checks()}
+        {checks}
         {!open && msg && <small role="status">{msg}</small>}
         <div className="outputButtons">
           <button type="button" className="alt quickBtn" disabled={disabled} onClick={downloadAll}>
@@ -190,8 +185,7 @@ function OutputActions({
       </div>
       {open && output && (
         <Modal title="匯出" close={() => { if (!busy) { setOpen(false); say('') } }}>
-          {checks()}
-          {chosen.notes && m.stale && <p className="warn">逐字稿已修改，請核對統整。</p>}
+          {checks}
           {output.files.map((f) => (
             <button key={f.name} className="link fileDownload" disabled={busy} onClick={() => download(f)}>
               <Download />{f.name}
