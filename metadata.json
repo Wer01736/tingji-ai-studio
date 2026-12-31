@@ -1,0 +1,8 @@
+{
+  "name": "聽記 AI Studio 版",
+  "description": "從錄音整理繁中會議紀錄與可回聽逐字稿。自備 Gemini 金鑰，可先離線體驗合成範例。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

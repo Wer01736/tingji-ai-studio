@@ -1,0 +1,35 @@
+{
+  "name": "tingji-ai-studio",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14"
+  },
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server.mjs",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "firebase": "^13.5.1",
+    "idb": "^8.0.3",
+    "lucide-react": "^0.562.0",
+    "mediabunny": "^1.66.8",
+    "opencc-js": "^1.4.2",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
+    "sirv": "^3.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.3",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.2",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1"
+  }
+}
