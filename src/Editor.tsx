@@ -304,6 +304,7 @@ type Props = {
   back: () => void
   erase: () => Promise<void>
   initialError: string
+  syncStatus?: string
   consolidate?: (m: Memo) => Promise<string>
   hasKey?: boolean
   mode?: ModelMode
@@ -324,6 +325,7 @@ export default function Editor({
   back,
   erase,
   initialError,
+  syncStatus,
   consolidate,
   hasKey,
   mode = 'transcribe',
@@ -378,38 +380,32 @@ export default function Editor({
   const rev = useRef(m.revision),
     queue = useRef(Promise.resolve(true)),
     latest = useRef(initial),
-    saved = useRef(initial)
+    saved = useRef<Memo | undefined>(initialError ? undefined : initial)
   const [busy, wait] = useState(false)
+  const syncRef = useRef(onSyncMemo)
+  syncRef.current = onSyncMemo
   function update(next: Memo) {
     latest.current = next
     set(next)
     info('儲存中…')
   }
-  function flush(clear = false, original?: Blob) {
-    const target = latest.current
+  function flush(clear = false) {
     return (queue.current = queue.current.then(async () => {
-      if (target === saved.current && !clear && !original) return true
+      const target = latest.current
+      // An earlier queued save may already have saved the same snapshot.
+      if (target === saved.current && !clear) return true
       try {
-        const row = await save(
-          { ...target, revision: rev.current },
-          clear ? null : original,
-        )
+        const row = await save({ ...target, revision: rev.current }, clear ? null : undefined)
         rev.current = row.revision
-        saved.current = target
         if (target === latest.current) {
+          latest.current = row
+          saved.current = row
           info('已存於此瀏覽器')
           err('')
+        } else {
+          saved.current = target
         }
-        if (onSyncMemo && !target.demo) {
-          void onSyncMemo({ ...target, ...row })
-            .then((syncId) => {
-              if (syncId) {
-                latest.current = { ...latest.current, driveSyncId: syncId }
-                if (target === latest.current) info('已同步至「聽記」資料夾')
-              }
-            })
-            .catch(() => {})
-        }
+        if (syncRef.current && !target.demo) void syncRef.current(row).catch(() => {})
         return true
       } catch (e) {
         err((e as Error).message)
@@ -485,7 +481,7 @@ export default function Editor({
           id="title"
           aria-label="標題"
           value={m.name}
-          onChange={(e) => update({ ...m, name: e.target.value })}
+          onChange={(e) => update({ ...latest.current, name: e.target.value })}
           maxLength={100}
         />
         <button
@@ -502,6 +498,7 @@ export default function Editor({
       <div className="meta" role="status">
         {m.demo ? '範例 · ' : ''}
         {status}
+        {syncStatus && !m.demo && ' · ' + syncStatus}
       </div>
       {error && <div className="warn">{error}</div>}
       <div className={'workspace' + (!audio ? ' textOnly' : '')}>
@@ -637,8 +634,6 @@ export default function Editor({
                   try {
                     const loaded = await onLoadDriveAudio(m.driveAudioId!)
                     if (loaded) {
-                      update({ ...latest.current, hasAudio: true })
-                      await flush(false, loaded)
                       setAudio(loaded)
                       flash('已從「聽記」載入原音')
                     }
@@ -812,7 +807,7 @@ export default function Editor({
                 aria-label="會議統整內容"
                 value={m.notes}
                 onChange={(e) =>
-                  update({ ...m, notes: e.target.value, stale: false })
+                  update({ ...latest.current, notes: e.target.value, stale: false })
                 }
               />
             </>
@@ -955,8 +950,16 @@ export default function Editor({
                   onClick={async () => {
                     wait(true)
                     ref.current?.pause()
-                    await flush()
-                    await erase()
+                    try {
+                      if (await flush()) await erase()
+                    } catch (e) {
+                      err((e as Error).message)
+                      flash((e as Error).message)
+                    } finally {
+                      wait(false)
+                      setConfirmAction('')
+                      show('')
+                    }
                   }}
                 >
                   確認刪除

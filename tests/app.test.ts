@@ -702,6 +702,7 @@ test('Google Drive 聽記資料夾建立、說明檔自動建立、音檔篩選�
   let uploadedMethod = ''
   let force401 = false
   let patched = false
+  let synced: typeof memo | undefined
 
   globalThis.fetch = async (url, init) => {
     const u = String(url)
@@ -710,9 +711,11 @@ test('Google Drive 聽記資料夾建立、說明檔自動建立、音檔篩選�
     if (force401) return new Response(null, { status: 401 })
     if (u.includes('/drive/v3/files?') && (!init?.method || init.method === 'GET')) {
       const qs = new URL(u).searchParams.get('q') || ''
+      if (qs.includes('.tingji.json')) return Response.json({
+        files: synced ? [{ id: 'up-1', name: synced.id + '.tingji.json' }] : [],
+      })
       if (
         qs.includes('application/vnd.google-apps.folder') ||
-        qs.includes('.tingji.json') ||
         qs.includes('00_')
       ) {
         return Response.json({ files: [] })
@@ -744,14 +747,23 @@ test('Google Drive 聽記資料夾建立、說明檔自動建立、音檔篩選�
         ],
       })
     }
+    if (u.includes('/drive/v3/files/up-1?alt=media') && !u.includes('/upload/')) {
+      return Response.json(synced)
+    }
     if (u.includes('/upload/drive/v3/files/up-1?') && init?.method === 'PATCH') {
       patched = true
+      synced = JSON.parse(await (init.body as Blob).text())
       return Response.json({ id: 'up-1' })
     }
     if (u.includes('/upload/drive/v3/files?') && init?.method === 'POST') {
       uploadedMethod = 'POST'
       if (init?.body instanceof Blob) {
-        uploadedPayloads.push(await init.body.text())
+        const body = await init.body.text()
+        uploadedPayloads.push(body)
+        if (body.includes('.tingji.json')) {
+          const sections = body.split('\r\n\r\n')
+          synced = JSON.parse(sections[2].split('\r\n')[0])
+        }
       }
       return Response.json({
         id: 'up-1',
@@ -810,6 +822,7 @@ test('Google Drive 聽記資料夾建立、說明檔自動建立、音檔篩選�
     const syncId2 = await drive.syncMemoToDrive(
       'test-drive-token',
       folders.sync.id,
+      { ...memo, driveSyncId: syncId1 },
       { ...memo, driveSyncId: syncId1 },
     )
     assert.equal(syncId2, 'up-1')

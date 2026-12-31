@@ -14,7 +14,9 @@ import {
 } from 'lucide-react'
 import { art } from './art'
 import { SegmentProgress } from './RecordingPanels'
-import { list, readAudio, save, remove } from './db'
+import { cacheAudio, getMemo, list, readAudio, save, remove } from './db'
+import { syncRecord, syncRecords, type SyncSession } from './sync'
+import { versionOf } from './syncVersion'
 import {
   consolidate,
   maybeAutoSummarize,
@@ -53,13 +55,13 @@ import {
   DRIVE_FOLDER_NAME,
   DRIVE_GLOSSARY_FILENAME,
   DriveAuthError,
+  DriveSyncConflict,
   clearDriveFolderCache,
   deleteDriveFile,
   downloadDriveFile,
   ensureDriveFolders,
-  listDriveSyncedMemos,
   readDriveGlossaryFile,
-  syncMemoToDrive,
+  readDriveMemo,
   uploadFileToDriveFolder,
   type DriveFolders,
 } from './drive'
@@ -635,9 +637,61 @@ function App() {
     [driveSyncing, setDriveSyncing] = useState(false),
     [driveNotice, setDriveNotice] = useState(''),
     [focusPrompt, setFocusPrompt] = useState(false)
+  const [recordSyncStatus, setRecordSyncStatus] = useState<Record<string, string>>({})
   const picker = useRef<HTMLInputElement>(null)
   const busy = stage >= 0
   const driveConnected = !!(driveUser && driveToken && driveFolders)
+  const driveSession = useRef<SyncSession | null>(null)
+  const syncQueue = useRef<Promise<void>>(Promise.resolve())
+  const retryTimer = useRef<number>(0)
+  const sessionEpoch = useRef(0)
+  const explicitLogin = useRef(false)
+  const bulkQueued = useRef(false)
+  const activeRecord = useRef<string | undefined>(undefined)
+  const processing = useRef(false)
+  activeRecord.current = job?.id
+  processing.current = busy
+  function canPull(id: string) {
+    return !processing.current && activeRecord.current !== id
+  }
+  function enqueueDrive<T>(work: () => Promise<T>) {
+    const task = syncQueue.current.then(work)
+    syncQueue.current = task.then(() => {}, () => {})
+    return task
+  }
+  function clearSession() {
+    driveSession.current = null
+    bulkQueued.current = false
+    setRecordSyncStatus({})
+    sessionEpoch.current++
+    clearTimeout(retryTimer.current)
+    retryTimer.current = 0
+  }
+  function scheduleSyncRetry() {
+    if (!driveSession.current || retryTimer.current) return
+    retryTimer.current = window.setTimeout(() => {
+      retryTimer.current = 0
+      if (!document.hidden && navigator.onLine) void syncFromDrive()
+    }, 30000)
+  }
+  async function refreshSyncState(preserveWarnings = false) {
+    const rows = await list()
+    setAll(rows)
+    const session = driveSession.current
+    if (!session) return
+    const states = await Promise.all(rows.filter((r) => !r.demo &&
+      (!r.syncOwner || r.syncOwner === session.owner)).map(async (r) => [
+        r.id,
+        r.syncBase && r.syncBase === await versionOf(r) ? '已同步至「聽記」' : '等待雲端同步',
+      ] as const))
+    if (driveSession.current === session) setRecordSyncStatus((prev) =>
+      Object.fromEntries(states.map(([id, status]) => [id,
+        preserveWarnings && (prev[id]?.startsWith('同步衝突') || prev[id]?.startsWith('雲端已更新'))
+          ? prev[id] : status,
+      ])),
+    )
+  }
+
   async function refresh(restore = false) {
     try {
       const rows = await list()
@@ -655,6 +709,7 @@ function App() {
     }
   }
   function handleDriveExpired() {
+    clearSession()
     clearGoogleToken()
     clearDriveFolderCache()
     setDriveToken(null)
@@ -662,68 +717,55 @@ function App() {
     setDriveNotice('Google 雲端硬碟登入已過期，請重新登入。')
     if (modal === 'drive') show('')
   }
-  async function syncFromDrive(
-    activeToken = driveToken,
-    folders = driveFolders,
-  ) {
-    if (!activeToken || !folders) return
-    setDriveSyncing(true)
-    setDriveNotice('')
-    try {
-      const remote = await listDriveSyncedMemos(activeToken, folders.sync.id)
-      const local = await list()
-      const byId = new Map(local.map((m) => [m.id, m]))
-      const remoteById = new Map(remote.map((r) => [r.id, r]))
-      let pulled = 0
-      let pushed = 0
-      for (const r of remote) {
-        if (r.demo) continue
-        const cur = byId.get(r.id)
-        if (!cur) {
-          await save({ ...r, revision: 0 })
-          pulled++
-        } else if (r.updated > cur.updated) {
-          await save({ ...r, revision: cur.revision })
-          pulled++
-        } else if (cur.updated > r.updated) {
-          const syncId = await syncMemoToDrive(activeToken, folders.sync.id, cur)
-          if (syncId && syncId !== cur.driveSyncId) {
-            await save({ ...cur, driveSyncId: syncId })
-          }
-          pushed++
-        } else if (r.driveSyncId && !cur.driveSyncId) {
-          await save({ ...cur, driveSyncId: r.driveSyncId })
+  async function syncFromDrive() {
+    const session = driveSession.current
+    if (!session || bulkQueued.current) return
+    bulkQueued.current = true
+    return enqueueDrive(async () => {
+      if (driveSession.current !== session) return
+      setDriveSyncing(true)
+      setDriveNotice('')
+      try {
+        const report = await syncRecords(session, canPull, () => driveSession.current === session)
+        if (driveSession.current !== session) return
+        await refreshSyncState()
+        setRecordSyncStatus((prev) => ({
+          ...prev,
+          ...Object.fromEntries(report.conflictIds.map((id) => [id, '同步衝突，已保留本機紀錄'])),
+          ...Object.fromEntries(report.deferredIds.map((id) => [id, '雲端已更新，請回首頁重新開啟'])),
+        }))
+        const detail = [
+          report.pulled || report.pushed ? `載入 ${report.pulled} 筆、上傳 ${report.pushed} 筆` : '',
+          report.conflicts ? `${report.conflicts} 筆有版本衝突，已保留本機內容` : '',
+          report.deferred ? `${report.deferred} 筆雲端已更新，請回首頁再開啟該紀錄` : '',
+        ].filter(Boolean).join('；')
+        setDriveNotice(detail ? `「${DRIVE_FOLDER_NAME}」：${detail}` : `已與「${DRIVE_FOLDER_NAME}」保持同步。`)
+        clearTimeout(retryTimer.current)
+        retryTimer.current = 0
+      } catch (e) {
+        if (driveSession.current !== session) return
+        if (e instanceof DriveAuthError) handleDriveExpired()
+        else {
+          setDriveNotice(message(e) + (e instanceof DriveSyncConflict ? '' : '；本機紀錄已保留，將再次同步。'))
+          if (!(e instanceof DriveSyncConflict)) scheduleSyncRetry()
         }
+      } finally {
+        if (driveSession.current === session) bulkQueued.current = false
+        setDriveSyncing(false)
       }
-      for (const cur of local) {
-        if (cur.demo || cur.driveSyncId || remoteById.has(cur.id)) continue
-        const syncId = await syncMemoToDrive(activeToken, folders.sync.id, cur)
-        if (syncId) {
-          await save({ ...cur, driveSyncId: syncId })
-          pushed++
-        }
-      }
-      setAll(await list())
-      const total = pulled + pushed
-      setDriveNotice(
-        total > 0
-          ? `已與「${DRIVE_FOLDER_NAME}」同步（載入 ${pulled} 筆、上傳 ${pushed} 筆）。`
-          : `已與「${DRIVE_FOLDER_NAME}」保持同步。`,
-      )
-    } catch (e) {
-      if (e instanceof DriveAuthError) handleDriveExpired()
-      else setDriveNotice(message(e))
-    } finally {
-      setDriveSyncing(false)
-    }
+    })
   }
   async function initDriveSession(user: User, token: string) {
+    clearSession()
+    const epoch = sessionEpoch.current
     setDriveLoading(true)
     setDriveNotice('')
     try {
       const folders = await ensureDriveFolders(token, user.uid)
+      if (sessionEpoch.current !== epoch) return
       setDriveFolders(folders)
-      await syncFromDrive(token, folders)
+      driveSession.current = { token, folderId: folders.sync.id, owner: user.uid }
+      await syncFromDrive()
     } catch (e) {
       if (e instanceof DriveAuthError) handleDriveExpired()
       else setDriveNotice(message(e))
@@ -732,6 +774,9 @@ function App() {
     }
   }
   async function handleGoogleLogin(openPickerAfter = false) {
+    clearSession()
+    explicitLogin.current = true
+    const epoch = sessionEpoch.current
     setDriveLoading(true)
     setDriveNotice('')
     say('')
@@ -740,18 +785,22 @@ function App() {
       setDriveUser(user)
       setDriveToken(token)
       const folders = await ensureDriveFolders(token, user.uid)
+      if (sessionEpoch.current !== epoch) return
       setDriveFolders(folders)
-      await syncFromDrive(token, folders)
+      driveSession.current = { token, folderId: folders.sync.id, owner: user.uid }
+      await syncFromDrive()
       if (openPickerAfter) show('drive')
     } catch (e) {
       setDriveNotice(
         message(e) || '無法完成 Google 登入，請允許彈出視窗後重試。',
       )
     } finally {
+      explicitLogin.current = false
       setDriveLoading(false)
     }
   }
   async function handleGoogleLogout() {
+    clearSession()
     clearDriveFolderCache()
     setDriveToken(null)
     setDriveFolders(null)
@@ -760,24 +809,55 @@ function App() {
     await signOutGoogle().catch(() => {})
   }
   async function syncOneMemo(memo: Memo): Promise<string | undefined> {
-    if (!driveToken || !driveFolders || memo.demo) return undefined
-    try {
-      return await syncMemoToDrive(driveToken, driveFolders.sync.id, memo)
-    } catch (e) {
-      if (e instanceof DriveAuthError) handleDriveExpired()
-      return undefined
-    }
+    const session = driveSession.current
+    if (!session || memo.demo) return undefined
+    setRecordSyncStatus((prev) => ({ ...prev, [memo.id]: '同步中…' }))
+    return enqueueDrive(async () => {
+      if (driveSession.current !== session) return undefined
+      try {
+        const result = await syncRecord(session, memo.id, canPull)
+        if (driveSession.current !== session) return undefined
+        await refreshSyncState(true)
+        if (result.action === 'deferred') {
+          setRecordSyncStatus((prev) => ({ ...prev, [memo.id]: '雲端已更新，請回首頁重新開啟' }))
+        }
+        return result.syncId
+      } catch (e) {
+        if (driveSession.current !== session) return undefined
+        setRecordSyncStatus((prev) => ({
+          ...prev, [memo.id]: e instanceof DriveSyncConflict ? '同步衝突，已保留本機紀錄' : '等待雲端同步',
+        }))
+        if (e instanceof DriveAuthError) handleDriveExpired()
+        else {
+          setDriveNotice(message(e))
+          if (!(e instanceof DriveSyncConflict)) scheduleSyncRetry()
+        }
+        return undefined
+      }
+    })
   }
-  // A second, detached save of a Drive ID would invalidate the next checkpoint.
+  async function deleteRecord(id: string) {
+    await enqueueDrive(async () => {
+      const current = await getMemo(id)
+      if (!current) return
+      const session = driveSession.current
+      if (current.driveSyncId) {
+        if (!session || (current.syncOwner && current.syncOwner !== session.owner))
+          throw Error('請先登入原本的 Google 帳號，再刪除同步紀錄。')
+        const remote = await readDriveMemo(session.token, session.folderId, id)
+        if (remote && remote.memo.driveSyncId !== current.driveSyncId) throw new DriveSyncConflict()
+        if (remote && (!current.syncBase || current.syncBase !== await versionOf(remote.memo)))
+          throw new DriveSyncConflict('雲端紀錄已更新，請先同步確認再刪除。')
+        if (remote) await deleteDriveFile(session.token, current.driveSyncId)
+      }
+      await remove(id)
+    })
+  }
+  // persist queues the Drive write. Keep the ID without saving a second copy.
   async function saveProgress(m: Memo, original?: Blob) {
     const saved = await persist(m, m.revision ? undefined : original)
-    if (saved.demo || !saved.revision) return saved
-    remember(saved.id)
-    if (!driveConnected) return saved
-    const id = await syncOneMemo(saved)
-    return id && id !== saved.driveSyncId
-      ? persist({ ...saved, driveSyncId: id })
-      : saved
+    if (!saved.demo && saved.revision) remember(saved.id)
+    return saved
   }
   async function saveFilesToDrive(files: File[]) {
     if (!driveToken || !driveFolders) throw Error('請先登入 Google 雲端硬碟。')
@@ -805,7 +885,10 @@ function App() {
         mimeType: job?.mime || 'audio/mp4',
         size: 0,
       })
-      audio(downloaded)
+      if (job) {
+        await cacheAudio(job.id, downloaded).catch(() => {})
+        audio(downloaded)
+      }
       return downloaded
     } catch (e) {
       if (e instanceof DriveAuthError) handleDriveExpired()
@@ -815,15 +898,33 @@ function App() {
   useEffect(() => {
     void refresh(true)
     const unsubscribe = initGoogleAuth(({ user, token }) => {
+      // The explicit popup handler owns credential setup and picker opening.
+      // Avoid racing its folder setup with the auth listener.
+      if (explicitLogin.current && user) return
       setDriveUser(user)
       setDriveToken(token)
       if (!token) {
+        clearSession()
         setDriveFolders(null)
         return
       }
       if (user) void initDriveSession(user, token)
     })
     return unsubscribe
+  }, [])
+  useEffect(() => {
+    const wake = () => {
+      if (!document.hidden && navigator.onLine && driveSession.current) void syncFromDrive()
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('pageshow', wake)
+    window.addEventListener('online', wake)
+    return () => {
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('pageshow', wake)
+      window.removeEventListener('online', wake)
+      clearTimeout(retryTimer.current)
+    }
   }, [])
   useEffect(() => {
     if (!busy) return
@@ -840,44 +941,55 @@ function App() {
     show('')
     preview(undefined)
     hist(false)
+    activeRecord.current = undefined
     set(undefined)
     audio(undefined)
     say('')
     warn('')
     pause(false)
     setConfirmDeleteJob(false)
-    void refresh()
+    if (driveSession.current) void syncFromDrive()
+    else void refresh()
   }
   async function open(j: Memo) {
     say('')
     warn('')
     pause(false)
     try {
+      if (driveSession.current && !j.demo) await syncOneMemo(j)
+      j = (await getMemo(j.id)) || j
       const src = await readAudio(j.id).catch(() => undefined)
       audio(src)
+      activeRecord.current = j.id
       set(j)
       if (!j.demo) remember(j.id)
-      if (j.hasAudio && !src) warn('找不到原始錄音，仍可讀取文字。')
+      if (j.hasAudio && !src && !j.driveAudioId) say('找不到原始錄音，仍可讀取文字。')
     } catch {
       say('此裝置無法載入錄音。')
     }
   }
+  // Every successful content checkpoint uses this one path: submission,
+  // background receipt, retry and final summary. Only durable rows are queued.
   async function persist(j: Memo, f?: Blob) {
+    let saved: Memo | undefined
     try {
-      return await save(j, f)
+      saved = await save(j, f)
+      warn('')
     } catch {
       if (f) {
         try {
-          const m = await save({ ...j, hasAudio: false })
+          saved = await save({ ...j, hasAudio: false })
           warn('空間不足，僅保存文字與工作編號，請保留原音。')
-          return m
-        } catch {
-          /* warning below */
-        }
+        } catch { /* report unsaved state below */ }
       }
-      warn('紀錄尚未寫入此裝置。請保持頁面開啟，完成後先匯出。')
-      return j
+      if (!saved) {
+        warn('紀錄尚未寫入此裝置。請保持頁面開啟，完成後先匯出。')
+        setRecordSyncStatus((prev) => ({ ...prev, [j.id]: '本次內容尚未同步' }))
+        return j
+      }
     }
+    if (!saved.demo) void syncOneMemo(saved)
+    return saved
   }
   async function resolveEffectiveTerms(): Promise<string> {
     const base = getTerms()
@@ -908,12 +1020,13 @@ function App() {
       const m = newMemo(f, d, demo)
       if (!demo) {
         m.mode = selectedMode
+        m.syncOwner = driveSession.current?.owner
         if (driveAudioId) m.driveAudioId = driveAudioId
       }
       const terms = demo ? '' : await resolveEffectiveTerms()
       const customPrompt = demo ? '' : getCustomPrompt()
       const checkpoint = (j: Memo) => saveProgress(j, f)
-      let next = demo
+      const next = demo
         ? { ...m, ...parseOutput(sampleText, d), phase: 'ready' as const }
         : await submit(m, f, key, terms, progress, checkpoint, {
             mode: selectedMode,
@@ -922,19 +1035,14 @@ function App() {
             customPrompt,
             onStatus: setJobStatus,
           })
-      if (!demo && next.phase === 'ready' && !next.slices) {
-        progress(1)
-        if (next.mode === 'transcribe') next = await saveProgress(next, f)
-        next = await maybeAutoSummarize(
-          next,
-          key,
-          terms,
-          setJobStatus,
-          customPrompt,
-        )
-      }
       audio(f)
-      set(await saveProgress(next, f))
+      let saved = await checkpoint(next)
+      if (!demo && saved.phase === 'ready' && !saved.slices) {
+        progress(1)
+        const summarized = await maybeAutoSummarize(saved, key, terms, setJobStatus, customPrompt)
+        if (summarized !== saved) saved = await persist(summarized)
+      }
+      set(saved)
     } catch (e) {
       say(message(e) + ' 請先確認用量，避免重複送件。')
     } finally {
@@ -948,7 +1056,8 @@ function App() {
       show('settings')
       return
     }
-    if (!blob) {
+    const retryAudio = blob || await readAudio(target.id).catch(() => undefined)
+    if (!retryAudio) {
       say('找不到原始錄音，請重新選擇檔案。')
       return
     }
@@ -963,9 +1072,9 @@ function App() {
       const terms = await resolveEffectiveTerms()
       const customPrompt = getCustomPrompt()
       const checkpoint = (j: Memo) => saveProgress(j)
-      let next = await retryFailed(
+      const next = await retryFailed(
         target,
-        blob,
+        retryAudio,
         key,
         terms,
         progress,
@@ -978,12 +1087,13 @@ function App() {
           onStatus: setJobStatus,
         },
       )
-      if (next.phase === 'ready' && !next.slices) {
+      let saved = await checkpoint(next)
+      if (saved.phase === 'ready' && !saved.slices) {
         progress(1)
-        if (next.mode === 'transcribe') next = await saveProgress(next)
-        next = await maybeAutoSummarize(next, key, terms, setJobStatus, customPrompt)
+        const summarized = await maybeAutoSummarize(saved, key, terms, setJobStatus, customPrompt)
+        if (summarized !== saved) saved = await persist(summarized)
       }
-      set(await saveProgress(next))
+      set(saved)
     } catch (e) {
       say(message(e))
     } finally {
@@ -1013,15 +1123,15 @@ function App() {
         say('')
         if (next === current) schedule(12000)
         else {
-          const finalNext = await maybeAutoSummarize(
-            next,
-            key,
-            await resolveEffectiveTerms(),
-            undefined,
-            getCustomPrompt(),
-          )
+          const received = await persist(next)
           if (stopped) return
-          const result = await saveProgress(finalNext)
+          const finalNext = received.phase === 'ready' && !received.slices
+            ? await maybeAutoSummarize(
+                received, key, await resolveEffectiveTerms(), undefined, getCustomPrompt(),
+              )
+            : received
+          if (stopped) return
+          const result = finalNext === received ? received : await persist(finalNext)
           if (!stopped) set(result)
         }
       } catch (e) {
@@ -1073,7 +1183,8 @@ function App() {
     return () => { document.title = before }
   }, [busy, failedSegment])
   const showList = all
-    .filter((x) => !history || x.name.toLowerCase().includes(q.toLowerCase()))
+    .filter((x) => (!driveUser || !x.syncOwner || x.syncOwner === driveUser.uid) &&
+      (!history || x.name.toLowerCase().includes(q.toLowerCase())))
     .slice(0, history ? undefined : 3)
   const records = showList.map((m) => (
     <button key={m.id} className="file" onClick={() => open(m)}>
@@ -1192,10 +1303,11 @@ function App() {
         </main>
       ) : job && editor ? (
         <Editor
-          key={job.id}
+          key={job.id + ':' + job.revision}
           initial={job}
           source={blob}
           initialError={storageError}
+          syncStatus={driveConnected && !job.demo ? recordSyncStatus[job.id] || '等待雲端同步' : undefined}
           hasKey={!!key}
           mode={mode}
           setMode={(next) => {
@@ -1236,10 +1348,7 @@ function App() {
           onSyncMemo={driveConnected ? syncOneMemo : undefined}
           onLoadDriveAudio={driveConnected ? loadAudioFromDrive : undefined}
           erase={async () => {
-            if (driveToken && job.driveSyncId) {
-              await deleteDriveFile(driveToken, job.driveSyncId).catch(() => {})
-            }
-            await remove(job.id)
+            await deleteRecord(job.id)
             home()
           }}
         />
@@ -1264,10 +1373,13 @@ function App() {
                   status={counts ? job.name + ' · 已完成 ' + counts.ready + ' / ' + counts.total + ' 段' : job.name}
                   slices={job.slices}
                 />
-                {canRetry && !job.hasAudio && <p className="warn">尚未保存原音，請保留原始錄音以便續傳。</p>}
+                {canRetry && !job.hasAudio && !job.driveAudioId && <p className="warn">尚未保存原音，請保留原始錄音以便續傳。</p>}
                 {storageError && <p role="alert" className="warn">{storageError}</p>}
                 {job.warning && !counts?.failed && !counts?.pending && (
                   <p role="alert" className="warn jobWarn">{job.warning}</p>
+                )}
+                {driveConnected && recordSyncStatus[job.id] && (
+                  <p className="muted" role="status">{recordSyncStatus[job.id]}</p>
                 )}
                 {isQuotaMessage(job.warning) && (
                   <p className="muted resetHint">
@@ -1316,17 +1428,29 @@ function App() {
                       </button>
                     ) : (
                       <>
-                        <p className="muted">找不到原始錄音，請重新選檔</p>
-                        <button
-                          className="alt"
-                          onClick={() => {
-                            home()
-                            setTimeout(() => picker.current?.click(), 0)
-                          }}
-                        >
-                          <FolderOpen />
-                          重新選檔
-                        </button>
+                        {job.driveAudioId && driveConnected ? (
+                          <button className="alt" disabled={driveLoading} onClick={async () => {
+                            setDriveLoading(true)
+                            try {
+                              await loadAudioFromDrive(job.driveAudioId!)
+                              say('')
+                            } catch (e) { say(message(e)) }
+                            finally { setDriveLoading(false) }
+                          }}>
+                            <FolderOpen />
+                            {driveLoading ? '載入中…' : '從「聽記」載入原音'}
+                          </button>
+                        ) : (
+                          <>
+                            <p className="muted">找不到原始錄音，請重新選檔</p>
+                            <button className="alt" onClick={() => {
+                              home()
+                              setTimeout(() => picker.current?.click(), 0)
+                            }}>
+                              <FolderOpen />重新選檔
+                            </button>
+                          </>
+                        )}
                       </>
                     ))}
                   <button className="alt" onClick={home} disabled={!!storageError && canRetry}>
@@ -1361,13 +1485,12 @@ function App() {
                     className="primary"
                     onClick={async () => {
                       setConfirmDeleteJob(false)
-                      if (driveToken && job.driveSyncId) {
-                        await deleteDriveFile(driveToken, job.driveSyncId).catch(
-                          () => {},
-                        )
+                      try {
+                        await deleteRecord(job.id)
+                        home()
+                      } catch (e) {
+                        say(message(e))
                       }
-                      await remove(job.id)
-                      home()
                     }}
                   >
                     確認刪除

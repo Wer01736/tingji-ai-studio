@@ -50,6 +50,12 @@ export type Memo = Transcript & {
   mode?: ModelMode
   driveAudioId?: string
   driveSyncId?: string
+  // Local-only sync bookkeeping. Never serialize owner or base to Drive.
+  syncOwner?: string
+  syncBase?: string
+  syncPending?: string
+  // Content versions acknowledged by writers of the cloud record.
+  syncHistory?: string[]
   phase: 'running' | 'ready' | 'failed'
   demo: boolean
   stale: boolean
